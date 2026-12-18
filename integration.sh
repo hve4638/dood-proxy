@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Only for a disposable local Engine rooted below /tmp/dood-*. See README.
+set -euo pipefail
+base=$(realpath "${1:?usage: integration.sh TEST_DIRECTORY BINARY}")
+binary=$(realpath "${2:?missing binary}")
+if (( $# != 2 )) && [[ ${3:?} != host ]]; then
+  echo "Run the proxy on the Docker host: integration.sh TEST_DIRECTORY BINARY" >&2
+  exit 1
+fi
+[[ ${base:?} =~ ^/tmp/dood-[a-zA-Z0-9.-]+$ && -S ${base:?}/engine.sock ]]
+engine() { docker --host "unix://${base:?}/engine.sock" "$@"; }
+root=$(engine info --format '{{.DockerRootDir}}')
+[[ ${root:?} == "${base:?}/"* ]]
+engine image inspect dood-test:local >/dev/null
+tmp=$(mktemp -d "${base:?}/case.XXXXXXXX")
+tag=$(basename "${tmp:?}" | tr '[:upper:].' '[:lower:]-')
+a() { docker --host "unix://${tmp:?}/sockets/${tag:?}-a/docker.sock" "$@"; }
+b() { docker --host "unix://${tmp:?}/sockets/${tag:?}-b/docker.sock" "$@"; }
+reader() { docker --host "unix://${tmp:?}/sockets/${tag:?}-reader/docker.sock" "$@"; }
+deny() {
+  if "$@" >"${tmp:?}/error" 2>&1 || ! grep -q 'dood:' "${tmp:?}/error"; then
+    cat "${tmp:?}/error" >&2
+    echo "Expected proxy refusal: $*" >&2
+    exit 1
+  fi
+}
+mkdir "${tmp:?}/work" "${tmp:?}/sockets"
+echo marker > "${tmp:?}/work/input"
+mkdir "${tmp:?}/work/src"
+echo nested > "${tmp:?}/work/src/input"
+ln -s src "${tmp:?}/work/link"
+svc="${tag:?}-svc"
+service=$(engine run -d --name "${svc:?}" -v "${tmp:?}/work:/data:ro" dood-test:local sh -c 'echo ready; sleep 300')
+parent=$(engine run -d -v "${tmp:?}/work:/work" dood-test:local sleep 300)
+cat > "${tmp:?}/policy.yaml" <<YAML
+engine: ${base:?}/engine.sock
+directory: ${tmp:?}/sockets
+roles:
+  developer:
+    create: true
+  viewer:
+    grants:
+      - targets: [${svc:?}]
+        allow: [logs]
+  diagnostic:
+    grants:
+      - targets: [${svc:?}]
+        allow: [exec]
+sandboxes:
+  ${tag:?}-a:
+    parent: "${parent:?}"
+    share: [/work]
+    roles: [developer, viewer, diagnostic]
+  ${tag:?}-b:
+    parent: "${parent:?}"
+    share: [/work]
+    roles: [developer]
+  ${tag:?}-reader:
+    roles: [viewer]
+YAML
+start_proxy() {
+  "${binary:?}" "${tmp:?}/policy.yaml" 2>>"${tmp:?}/proxy.log" &
+  pid=$!
+  for i in {1..50}; do
+    if a version >/dev/null 2>&1 && b version >/dev/null 2>&1 && reader version >/dev/null 2>&1; then return; fi
+    sleep .1
+  done
+  echo "Proxy failed: ${tmp:?}" >&2
+  exit 1
+}
+stop_proxy() {
+  kill -TERM "${pid:?}"
+  wait "${pid:?}"
+}
+start_proxy
+trap stop_proxy EXIT
+aid=$(a run -d --name db dood-test:local sleep 300)
+bid=$(b run -d --name db dood-test:local sleep 300)
+[[ ${aid:?} != "${bid:?}" && $(a ps --format '{{.Names}}') == db ]]
+[[ $(a ps -lq --no-trunc) == "${aid:?}" ]]
+deny a stop "${bid:?}"
+deny a rm -f "${svc:?}"
+deny b logs "${svc:?}"
+[[ $(reader logs "${svc:?}") == ready ]]
+deny reader exec "${svc:?}" echo unexpected
+deny reader stop "${service:?}"
+deny reader create dood-test:local echo unexpected
+deny reader network create "${tag:?}-unwanted"
+deny a run --privileged dood-test:local echo unexpected
+deny a run -v /etc:/etc-test dood-test:local echo unexpected
+deny a system prune -af --volumes
+[[ $(a logs "${svc:?}") == ready && $(a exec "${svc:?}" cat /data/input) == marker ]]
+[[ $(echo stdin | a exec -i "${svc:?}" cat) == stdin ]]
+a exec -t "${svc:?}" echo tty | grep -q tty
+result=0
+a exec "${svc:?}" sh -c 'exit 7' || result=$?
+[[ ${result:?} == 7 ]]
+[[ $(a run --rm -v /work:/data:ro dood-test:local cat /data/input) == marker ]]
+[[ $(a run --rm --mount type=bind,src=/work,dst=/data,readonly dood-test:local cat /data/input) == marker ]]
+[[ $(a run --rm -v /work/src/input:/data:ro dood-test:local cat /data) == nested ]]
+deny a create --mount type=bind,src=/work/link,dst=/data,readonly dood-test:local echo unexpected
+deny a create -v /work/link/input:/data:ro dood-test:local echo unexpected
+deny a create -v /work/missing:/data:ro dood-test:local echo unexpected
+check=$(a create -v /work/src:/data:ro dood-test:local cat /data/input)
+mv "${tmp:?}/work/src" "${tmp:?}/work/renamed"
+ln -s renamed "${tmp:?}/work/src"
+deny a start "${check:?}"
+a rm "${check:?}" >/dev/null
+stop_proxy
+start_proxy
+[[ $(a inspect -f '{{.Id}}' db) == "${aid:?}" ]]
+mapfile -t ids < <(a ps -aq --no-trunc)
+[[ ${#ids[@]} == 1 && ${ids[0]:?} == "${aid:?}" ]]
+a rm -f "${ids[@]:?}" >/dev/null
+compose() {
+  "${1:?}" compose -p same -f - "${@:2}" <<'YAML'
+services:
+  api:
+    image: dood-test:local
+    container_name: api
+    volumes: ["/work:/data:ro"]
+    command: ["sleep", "300"]
+  db:
+    image: dood-test:local
+    command: ["sleep", "300"]
+YAML
+}
+compose a up -d
+compose b up -d
+compose a ps
+compose a logs
+[[ $(a exec api cat /data/input) == marker ]]
+a exec api ping -c 1 db >/dev/null
+compose a down -t 0
+[[ -z $(a ps -aq) ]]
+b exec api ping -c 1 db >/dev/null
+[[ $(engine inspect -f '{{.State.Running}}' "${bid:?}") == true ]]
+[[ $(engine exec "${service:?}" cat /data/input) == marker ]]
+compose b down -t 0
+engine rename "${service:?}" "${svc:?}-old"
+replacement=$(engine run -d --name "${svc:?}" dood-test:local sh -c 'echo replacement; sleep 300')
+[[ $(reader logs "${svc:?}") == ready ]]
+deny reader logs "${replacement:?}"
+stop_proxy
+start_proxy
+[[ $(reader logs "${svc:?}") == replacement ]]
+engine rm -f "${bid:?}" "${parent:?}" "${service:?}" "${replacement:?}" >/dev/null
+echo "PASS host ${root:?}"

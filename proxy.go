@@ -1,0 +1,411 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+const owner = "io.dood.sandbox"
+
+var (
+	version    = regexp.MustCompile(`^/v1\.([4-9][0-9]|[1-9][0-9]{2,})/`)
+	missing    = errors.New("no such resource in this sandbox")
+	denied     = errors.New("operation outside sandbox permissions")
+	badRequest = errors.New("invalid request")
+	upstream   = errors.New("engine lookup failed")
+)
+
+type proxy struct {
+	name string
+	sandbox
+	engine http.RoundTripper
+}
+
+// Keep fields we don't change, including integer precision.
+type object = map[string]any
+
+func field(o object, k string) object { v, _ := o[k].(object); return v }
+func str(o object, k string) string   { v, _ := o[k].(string); return v }
+func decode(r io.Reader, v any) error {
+	d := json.NewDecoder(r)
+	d.UseNumber()
+	return d.Decode(v)
+}
+
+func (p *proxy) get(ctx context.Context, endpoint string) (object, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://docker"+endpoint, nil)
+	if err != nil {
+		return nil, badRequest
+	}
+	res, err := p.engine.RoundTrip(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", upstream, err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 404 {
+		return nil, missing
+	}
+	if res.StatusCode != 200 {
+		return nil, fmt.Errorf("%w: HTTP %d", upstream, res.StatusCode)
+	}
+	var o object
+	if err := decode(res.Body, &o); err != nil || o == nil {
+		return nil, upstream
+	}
+	return o, nil
+}
+
+func (p *proxy) prefix() string          { return "dood-" + p.name + "__" }
+func (p *proxy) logical(s string) string { return strings.TrimPrefix(s, p.prefix()) }
+
+func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r.URL.RawPath = ""
+	route := version.ReplaceAllString(r.URL.Path, "/")
+	reverse := httputil.ReverseProxy{
+		Transport: p.engine,
+		Rewrite: func(req *httputil.ProxyRequest) {
+			req.Out.URL.Scheme = "http"
+			req.Out.URL.Host = "docker"
+			req.Out.Host = "docker"
+		},
+	}
+	err := p.route(r, route, &reverse)
+	if err == nil {
+		reverse.ServeHTTP(w, r)
+		return
+	}
+	status := http.StatusForbidden
+	switch {
+	case errors.Is(err, badRequest):
+		status = http.StatusBadRequest
+	case errors.Is(err, upstream):
+		status = http.StatusBadGateway
+	case errors.Is(err, missing):
+		status = http.StatusNotFound
+	}
+	log.Printf("%s %s %q: %q", p.name, r.Method, route, err.Error())
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(object{"message": "dood: " + err.Error()})
+}
+
+// Explicit API surface. Unknown operations (including all daemon-wide prunes) stop here.
+func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) error {
+	if path.Clean(r.URL.Path) != r.URL.Path || path.Clean(route) != route {
+		return badRequest
+	}
+	upgrade := strings.EqualFold(r.Header.Get("Upgrade"), "tcp")
+	r.Header.Del("Upgrade")
+	method := r.Method
+	switch method + " " + route {
+	case "HEAD /_ping", "GET /_ping", "GET /version":
+		return nil
+	}
+	if route == r.URL.Path {
+		return fmt.Errorf("%w: Docker API v1.40 or newer required", badRequest)
+	}
+	switch method + " " + route {
+	case "GET /containers/json", "GET /networks":
+		// Let Docker filter before applying limits such as docker ps -l.
+		q := r.URL.Query()
+		filters := map[string][]string{}
+		if raw := q.Get("filters"); raw == "" || json.Unmarshal([]byte(raw), &filters) == nil && filters != nil {
+			filters["label"] = append(filters["label"], owner+"="+p.name)
+			data, _ := json.Marshal(filters)
+			q.Set("filters", string(data))
+			r.URL.RawQuery = q.Encode()
+		}
+		// Also enforce ownership on the response, including legacy filter formats.
+		rp.ModifyResponse = p.list
+		return nil
+	case "POST /containers/create":
+		if !p.Create {
+			return fmt.Errorf("container creation requires a role with create: true")
+		}
+		return edit(r, func(o object) error { return p.create(r, o) })
+	case "POST /networks/create":
+		if !p.Create {
+			return fmt.Errorf("network creation requires a role with create: true")
+		}
+		return edit(r, p.createNetwork)
+	}
+	if p.Create && method == "GET" && route != "/images/json" && strings.HasPrefix(route, "/images/") && strings.HasSuffix(route, "/json") {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(route, "/"), "/")
+	if len(parts) < 2 || len(parts) > 3 {
+		return denied
+	}
+	kind, ref := parts[0], parts[1]
+	if !resource.MatchString(ref) {
+		return badRequest
+	}
+	op := ""
+	if len(parts) == 3 {
+		op = parts[2]
+	}
+	setID := func(id string) {
+		r.URL.Path = strings.TrimSuffix(r.URL.Path, route) + "/" + kind + "/" + id
+		if op != "" {
+			r.URL.Path += "/" + op
+		}
+	}
+	switch kind {
+	case "networks":
+		if op != "" || (method != "GET" && method != "DELETE") {
+			return denied
+		}
+		net, err := p.network(r.Context(), ref)
+		if err != nil {
+			return err
+		}
+		setID(str(net, "Id"))
+		if method == "GET" {
+			rp.ModifyResponse = p.inspect("")
+		}
+		return nil
+	case "exec":
+		if !fullID.MatchString(ref) || !slices.Contains([]string{"GET json", "POST start", "POST resize"}, method+" "+op) {
+			return denied
+		}
+		ex, err := p.get(r.Context(), "/exec/"+ref+"/json")
+		if err != nil {
+			return err
+		}
+		id := str(ex, "ContainerID")
+		if !fullID.MatchString(id) {
+			return denied
+		}
+		allowed, _, err := p.container(r.Context(), id, "exec")
+		if err != nil {
+			return err
+		}
+		if id != allowed {
+			return denied
+		}
+		if op == "start" && upgrade {
+			r.Header.Set("Upgrade", "tcp")
+		}
+		return nil
+	case "containers":
+		switch method + " " + op {
+		case "GET json", "GET logs", "POST exec", "POST start", "POST stop", "POST restart", "POST wait", "POST attach", "POST resize", "POST kill", "DELETE ":
+			if op != "exec" && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) {
+				return fmt.Errorf("%w: unexpected container operation body", badRequest)
+			}
+		default:
+			return denied
+		}
+		id, alias, err := p.container(r.Context(), ref, op)
+		if err != nil {
+			return err
+		}
+		setID(id)
+		switch op {
+		case "json":
+			rp.ModifyResponse = p.inspect(alias)
+		case "attach":
+			if upgrade {
+				r.Header.Set("Upgrade", "tcp")
+			}
+		case "exec":
+			return edit(r, func(o object) error {
+				if err := exactKeys(o, "Privileged"); err != nil {
+					return err
+				}
+				if o["Privileged"] == true {
+					return denied
+				}
+				return nil
+			})
+		}
+		return nil
+	}
+	return denied
+}
+
+func (p *proxy) container(ctx context.Context, ref, op string) (id, grantAlias string, err error) {
+	for alias, g := range p.Grants {
+		if ref == alias || ref == g.ID {
+			// Docker CLI performs inspect before logs and exec.
+			if op == "json" || slices.Contains(g.Allow, op) {
+				return g.ID, alias, nil
+			}
+			return "", "", denied
+		}
+	}
+	if !p.Create {
+		return "", "", denied
+	}
+	o, err := p.lookup(ctx, "containers", ref, "/json")
+	if err != nil {
+		return "", "", err
+	}
+	if str(field(field(o, "Config"), "Labels"), owner) != p.name {
+		return "", "", missing
+	}
+	if op == "start" || op == "restart" {
+		if err := p.recheckMounts(ctx, o); err != nil {
+			return "", "", err
+		}
+	}
+	return str(o, "Id"), "", nil
+}
+
+func (p *proxy) network(ctx context.Context, ref string) (object, error) {
+	if !p.Create {
+		return nil, denied
+	}
+	o, err := p.lookup(ctx, "networks", ref, "")
+	if err != nil {
+		return nil, err
+	}
+	if str(field(o, "Labels"), owner) != p.name {
+		return nil, missing
+	}
+	return o, nil
+}
+
+func (p *proxy) lookup(ctx context.Context, kind, ref, suffix string) (object, error) {
+	if !resource.MatchString(ref) {
+		return nil, badRequest
+	}
+	get := func(name string) (object, error) { return p.get(ctx, "/"+kind+"/"+name+suffix) }
+	o, err := get(p.prefix() + ref)
+	// Docker also assigns unprefixed random names for unnamed containers.
+	// Both lookups require the same owner label check by the caller.
+	if errors.Is(err, missing) {
+		o, err = get(ref)
+	}
+	if err == nil && !fullID.MatchString(str(o, "Id")) {
+		return nil, upstream
+	}
+	return o, err
+}
+
+func edit(r *http.Request, fn func(object) error) error {
+	var body object
+	defer r.Body.Close()
+	const limit = 4 << 20
+	input, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil || len(input) > limit || !json.Valid(input) || decode(bytes.NewReader(input), &body) != nil || body == nil {
+		return fmt.Errorf("%w: expected one JSON object (max 4 MiB)", badRequest)
+	}
+	if err := fn(body); err != nil {
+		return err
+	}
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	r.ContentLength = int64(len(data))
+	r.TransferEncoding = nil
+	return nil
+}
+
+func replace(res *http.Response, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	res.Body = io.NopCloser(bytes.NewReader(data))
+	res.ContentLength = int64(len(data))
+	res.Header.Del("Content-Length")
+	return nil
+}
+
+func (p *proxy) list(res *http.Response) error {
+	if res.StatusCode != 200 {
+		return nil
+	}
+	defer res.Body.Close()
+	var items []object
+	if err := decode(res.Body, &items); err != nil {
+		return err
+	}
+	out := []object{}
+	for _, o := range items {
+		if !p.Create || str(field(o, "Labels"), owner) != p.name {
+			continue
+		}
+		p.rename(o)
+		out = append(out, o)
+	}
+	return replace(res, out)
+}
+
+func (p *proxy) inspect(alias string) func(*http.Response) error {
+	return func(res *http.Response) error {
+		if res.StatusCode != 200 {
+			if alias != "" {
+				defer res.Body.Close()
+				return replace(res, object{"message": "dood: cannot inspect delegated service"})
+			}
+			return nil
+		}
+		defer res.Body.Close()
+		var o object
+		if err := decode(res.Body, &o); err != nil {
+			return err
+		}
+		if alias != "" {
+			g := p.Grants[alias]
+			if str(o, "Id") != g.ID {
+				return upstream
+			}
+			// CLI preflight only. Don't expose the service's env or mounts.
+			state := field(o, "State")
+			o = object{
+				"Id": g.ID, "Name": "/" + alias,
+				"State":  object{"Running": state["Running"], "Paused": state["Paused"], "Restarting": state["Restarting"], "Status": state["Status"]},
+				"Config": object{"Tty": field(o, "Config")["Tty"]},
+			}
+		} else {
+			p.rename(o)
+		}
+		return replace(res, o)
+	}
+}
+
+func (p *proxy) rename(o object) {
+	if name := str(o, "Name"); name != "" {
+		if base, ok := strings.CutPrefix(name, "/"); ok {
+			o["Name"] = "/" + p.logical(base)
+		} else {
+			o["Name"] = p.logical(name)
+		}
+	}
+	if names, ok := o["Names"].([]any); ok {
+		for i, n := range names {
+			names[i] = "/" + p.logical(strings.TrimPrefix(fmt.Sprint(n), "/"))
+		}
+	}
+	settings := field(o, "NetworkSettings")
+	if nets := field(settings, "Networks"); nets != nil {
+		renamed := object{}
+		for name, v := range nets {
+			renamed[p.logical(name)] = v
+		}
+		settings["Networks"] = renamed
+	}
+	for _, v := range field(o, "Containers") {
+		if c, ok := v.(object); ok {
+			c["Name"] = p.logical(str(c, "Name"))
+		}
+	}
+}

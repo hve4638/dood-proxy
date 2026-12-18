@@ -1,0 +1,196 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"slices"
+
+	"go.yaml.in/yaml/v3"
+)
+
+type role struct {
+	Create bool
+	Grants []struct {
+		Targets []string
+		Allow   []string
+	}
+}
+
+type config struct {
+	Engine    string
+	Directory string
+	Roles     map[string]role `json:"-"`
+	Sandboxes map[string]sandbox
+}
+
+type sandbox struct {
+	Parent string
+	Share  []string         // exact mount destinations in Parent
+	Roles  []string         `json:"-"`
+	Create bool             `yaml:"-" json:"-"`
+	Grants map[string]grant `yaml:"-"`
+}
+
+type grant struct {
+	ID    string
+	Allow []string
+}
+
+var (
+	key      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+	fullID   = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	resource = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+)
+
+// Keep the original JSON schema and its implicit child-management permission
+// separate from YAML. A YAML sandbox starts with no permissions.
+func (c *config) load(r io.Reader, legacy bool) error {
+	var decode func(any) error
+	if legacy {
+		d := json.NewDecoder(r)
+		d.DisallowUnknownFields()
+		decode = d.Decode
+	} else {
+		d := yaml.NewDecoder(r)
+		d.KnownFields(true)
+		decode = d.Decode
+	}
+	if err := decode(c); err != nil {
+		return err
+	}
+	if decode(new(any)) != io.EOF {
+		return fmt.Errorf("expected one configuration document")
+	}
+	for name, s := range c.Sandboxes {
+		s.Create = legacy
+		if !legacy && s.Parent == "" {
+			s.Parent = name
+		}
+		c.Sandboxes[name] = s
+	}
+	return c.validate()
+}
+
+func checkActions(ops []string) error {
+	if len(ops) == 0 {
+		return fmt.Errorf("empty allow list")
+	}
+	for _, op := range ops {
+		if !slices.Contains([]string{"exec", "logs", "start", "stop", "restart"}, op) {
+			return fmt.Errorf("invalid grant %q", op)
+		}
+	}
+	return nil
+}
+
+func (c config) validate() error {
+	if !filepath.IsAbs(c.Engine) || !filepath.IsAbs(c.Directory) || len(c.Sandboxes) == 0 {
+		return fmt.Errorf("set absolute engine and directory paths and at least one sandbox")
+	}
+	for name, role := range c.Roles {
+		if !key.MatchString(name) {
+			return fmt.Errorf("invalid role name %q", name)
+		}
+		for _, g := range role.Grants {
+			if len(g.Targets) == 0 {
+				return fmt.Errorf("role %q: no targets", name)
+			}
+			for _, target := range g.Targets {
+				if !resource.MatchString(target) {
+					return fmt.Errorf("role %q: invalid target %q", name, target)
+				}
+			}
+			if err := checkActions(g.Allow); err != nil {
+				return fmt.Errorf("role %q: %w", name, err)
+			}
+		}
+	}
+	for name, s := range c.Sandboxes {
+		for _, role := range s.Roles {
+			if _, ok := c.Roles[role]; !ok {
+				return fmt.Errorf("sandbox %q: unknown role %q", name, role)
+			}
+		}
+		if !key.MatchString(name) {
+			return fmt.Errorf("invalid sandbox key %q", name)
+		}
+		if s.Parent != "" && !resource.MatchString(s.Parent) {
+			return fmt.Errorf("%s: invalid parent name or ID", name)
+		}
+		for _, path := range s.Share {
+			if s.Parent == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || path == "/var/run/docker.sock" || path == "/run/docker.sock" {
+				return fmt.Errorf("%s: share requires parent and a specific workspace mount", name)
+			}
+		}
+		seen := map[string]bool{}
+		for alias, g := range s.Grants {
+			if !key.MatchString(alias) || !fullID.MatchString(g.ID) || seen[g.ID] {
+				return fmt.Errorf("%s: check grant alias and unique full ID for %q", name, alias)
+			}
+			seen[g.ID] = true
+			if err := checkActions(g.Allow); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Merge permissions once, never while serving a Docker request.
+func (s *sandbox) addRole(r role) {
+	s.Create = s.Create || r.Create
+	for _, rule := range r.Grants {
+		for _, target := range rule.Targets {
+			g := s.Grants[target]
+			for _, op := range rule.Allow {
+				if !slices.Contains(g.Allow, op) {
+					g.Allow = append(g.Allow, op)
+				}
+			}
+			s.Grants[target] = g
+		}
+	}
+}
+
+// Pin each assigned name to an exact Docker ID before opening any sockets.
+func (c config) resolve(ctx context.Context, engine http.RoundTripper) error {
+	client := proxy{engine: engine}
+	ids := map[string]string{}
+	for name, s := range c.Sandboxes {
+		if len(s.Roles) == 0 {
+			continue
+		}
+		s.Grants = map[string]grant{}
+		for _, roleName := range s.Roles {
+			s.addRole(c.Roles[roleName])
+		}
+		aliases := map[string]string{}
+		for target, g := range s.Grants {
+			id := ids[target]
+			if id == "" {
+				o, err := client.get(ctx, "/containers/"+target+"/json")
+				if err != nil {
+					return fmt.Errorf("sandbox %q: cannot resolve target %q: %w", name, target, err)
+				}
+				id = str(o, "Id")
+				if !fullID.MatchString(id) || (target != id && str(o, "Name") != "/"+target) {
+					return fmt.Errorf("target %q requires an exact name or full ID", target)
+				}
+				ids[target] = id
+			}
+			if other := aliases[id]; other != "" {
+				return fmt.Errorf("%s: use one name for %q and %q", name, other, target)
+			}
+			aliases[id] = target
+			g.ID = id
+			s.Grants[target] = g
+		}
+		c.Sandboxes[name] = s
+	}
+	return nil
+}

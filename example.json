@@ -1,0 +1,11 @@
+{
+  "engine": "/var/run/docker.sock",
+  "directory": "/tmp/dood-demo/sockets",
+  "sandboxes": {
+    "a": {
+      "parent": "agent-a",
+      "share": ["/work"]
+    },
+    "b": {}
+  }
+}
