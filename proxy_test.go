@@ -184,6 +184,48 @@ func TestStrictFields(t *testing.T) {
 	}
 }
 
+func TestManagedName(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	name, label := "mcp", ""
+	p := &proxy{name: "omc", sandbox: sandbox{Manage: []string{"mcp"}}}
+	p.engine = fakeEngine(func(r *http.Request) *http.Response {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1.54/containers/create":
+			if r.URL.RawQuery != "name=mcp" {
+				t.Fatal(r.URL)
+			}
+			return reply(201, object{"Id": id})
+		case "GET /containers/mcp/json", "GET /containers/" + id + "/json", "GET /v1.54/containers/" + id + "/json":
+			return reply(200, object{"Id": id, "Name": "/" + name,
+				"Config": object{"Env": []string{"private"}, "Labels": object{owner: label}}})
+		case "DELETE /v1.54/containers/" + id:
+			return reply(204, nil)
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL)
+			return nil
+		}
+	})
+	request(t, p, "POST", "/containers/create?name=mcp", "{}", 201)
+	request(t, p, "POST", "/containers/create?name=mcp&name=other", "{}", 400)
+	for _, query := range []string{"", "?name=", "?name=MCP", "?name=mcp2"} {
+		request(t, p, "POST", "/containers/create"+query, "{}", 403)
+	}
+	request(t, p, "POST", "/containers/create?name=mcp", `{"HostConfig":{"Privileged":true}}`, 403)
+	if got := request(t, p, "GET", "/containers/mcp/json", "", 200); strings.Contains(got, "private") {
+		t.Fatal(got)
+	}
+	request(t, p, "DELETE", "/containers/mcp?v=1", "", 403)
+	request(t, p, "DELETE", "/containers/mcp?v=false", "", 204)
+	request(t, p, "DELETE", "/containers/mcp", "", 204)
+	label = "other"
+	request(t, p, "DELETE", "/containers/mcp", "", 404)
+	name, label = "renamed", "omc"
+	request(t, p, "DELETE", "/containers/"+id, "", 403)
+	request(t, p, "DELETE", "/containers/mcp", "", 403)
+	p.Create = true
+	request(t, p, "POST", "/containers/create?name=mcp", "{}", 201)
+}
+
 func TestGrantInspect(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	p := &proxy{name: "a", sandbox: sandbox{Grants: map[string]grant{"svc": {id, []string{"logs"}}}}}

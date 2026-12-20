@@ -17,6 +17,7 @@ tag=$(basename "${tmp:?}" | tr '[:upper:].' '[:lower:]-')
 a() { docker --host "unix://${tmp:?}/sockets/${tag:?}-a/docker.sock" "$@"; }
 b() { docker --host "unix://${tmp:?}/sockets/${tag:?}-b/docker.sock" "$@"; }
 reader() { docker --host "unix://${tmp:?}/sockets/${tag:?}-reader/docker.sock" "$@"; }
+manager() { docker --host "unix://${tmp:?}/sockets/${tag:?}-manager/docker.sock" "$@"; }
 deny() {
   if "$@" >"${tmp:?}/error" 2>&1 || ! grep -q 'dood:' "${tmp:?}/error"; then
     cat "${tmp:?}/error" >&2
@@ -30,6 +31,7 @@ mkdir "${tmp:?}/work/src"
 echo nested > "${tmp:?}/work/src/input"
 ln -s src "${tmp:?}/work/link"
 svc="${tag:?}-svc"
+managed="${tag:?}-mcp"
 service=$(engine run -d --name "${svc:?}" -v "${tmp:?}/work:/data:ro" dood-test:local sh -c 'echo ready; sleep 300')
 parent=$(engine run -d -v "${tmp:?}/work:/work" dood-test:local sleep 300)
 cat > "${tmp:?}/policy.yaml" <<YAML
@@ -38,6 +40,8 @@ directory: ${tmp:?}/sockets
 roles:
   developer:
     create: true
+  manager:
+    manage: [${managed:?}]
   viewer:
     grants:
       - targets: [${svc:?}]
@@ -57,12 +61,14 @@ sandboxes:
     roles: [developer]
   ${tag:?}-reader:
     roles: [viewer]
+  ${tag:?}-manager:
+    roles: [manager]
 YAML
 start_proxy() {
   "${binary:?}" "${tmp:?}/policy.yaml" 2>>"${tmp:?}/proxy.log" &
   pid=$!
   for i in {1..50}; do
-    if a version >/dev/null 2>&1 && b version >/dev/null 2>&1 && reader version >/dev/null 2>&1; then return; fi
+    if a version >/dev/null 2>&1 && b version >/dev/null 2>&1 && reader version >/dev/null 2>&1 && manager version >/dev/null 2>&1; then return; fi
     sleep .1
   done
   echo "Proxy failed: ${tmp:?}" >&2
@@ -74,6 +80,26 @@ stop_proxy() {
 }
 start_proxy
 trap stop_proxy EXIT
+deny manager create dood-test:local echo unexpected
+deny manager create --name "${managed:?}-other" dood-test:local echo unexpected
+deny manager create --name "${managed:?}" -v /etc:/etc-test dood-test:local echo unexpected
+deny manager network create "${tag:?}-unwanted"
+deny manager stop "${service:?}"
+mid=$(manager run -d --name "${managed:?}" dood-test:local sh -c 'echo ready; sleep 300')
+[[ $(engine inspect -f '{{.Name}}' "${mid:?}") == "/${managed:?}" ]]
+[[ $(manager ps --format '{{.Names}}') == "${managed:?}" ]]
+[[ $(manager logs "${managed:?}") == ready && $(manager exec "${managed:?}" echo ok) == ok ]]
+manager stop -t 0 "${managed:?}" >/dev/null
+manager start "${managed:?}" >/dev/null
+manager restart -t 0 "${managed:?}" >/dev/null
+engine rename "${mid:?}" "${managed:?}-old"
+deny manager rm -f "${mid:?}"
+[[ -z $(manager ps -aq) ]]
+engine run -d --name "${managed:?}" dood-test:local sleep 300 >/dev/null
+[[ $(manager exec "${managed:?}" echo replacement) == replacement ]]
+manager rm -f "${managed:?}" >/dev/null
+[[ $(manager run --rm --name "${managed:?}" dood-test:local echo recreated) == recreated ]]
+engine rm -f "${mid:?}" >/dev/null
 aid=$(a run -d --name db dood-test:local sleep 300)
 bid=$(b run -d --name db dood-test:local sleep 300)
 [[ ${aid:?} != "${bid:?}" && $(a ps --format '{{.Names}}') == db ]]

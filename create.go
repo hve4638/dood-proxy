@@ -117,30 +117,41 @@ func (p *proxy) createNetwork(o object) error {
 	return nil
 }
 
-func (p *proxy) create(r *http.Request, o object) error {
+func (p *proxy) create(r *http.Request) error {
+	q := r.URL.Query()
+	name := q.Get("name")
+	if len(q["name"]) > 1 || name != "" && !resource.MatchString(name) {
+		return badRequest
+	}
+	// Managed containers use their exact host names, even with a developer role.
+	if !slices.Contains(p.Manage, name) {
+		if !p.Create {
+			return fmt.Errorf("container creation requires a permitted name or create: true")
+		}
+		if _, reserved := p.Grants[name]; reserved {
+			return fmt.Errorf("name %s reserved for grant", name)
+		}
+		if name != "" {
+			q.Set("name", p.prefix()+name)
+		}
+	}
+	r.URL.RawQuery = q.Encode()
+	return edit(r, func(o object) error { return p.containerOptions(r.Context(), o) })
+}
+
+func (p *proxy) containerOptions(ctx context.Context, o object) error {
 	if err := exactKeys(o, "Labels", "HostConfig", "Volumes", "NetworkingConfig"); err != nil {
 		return err
 	}
 	if err := exactKeys(field(o, "NetworkingConfig"), "EndpointsConfig"); err != nil {
 		return err
 	}
-	q := r.URL.Query()
-	if name := q.Get("name"); name != "" {
-		if !resource.MatchString(name) {
-			return badRequest
-		}
-		if _, reserved := p.Grants[name]; reserved {
-			return fmt.Errorf("name %s reserved for grant", name)
-		}
-		q.Set("name", p.prefix()+name)
-		r.URL.RawQuery = q.Encode()
-	}
 	p.label(o)
 	h := field(o, "HostConfig")
 	if err := hostOptions(h); err != nil {
 		return err
 	}
-	if err := p.mounts(r.Context(), h); err != nil {
+	if err := p.mounts(ctx, h); err != nil {
 		return err
 	}
 	if len(field(o, "Volumes")) > 0 {
@@ -157,7 +168,7 @@ func (p *proxy) create(r *http.Request, o object) error {
 		if err := keep(opts, "Aliases"); err != nil {
 			return err
 		}
-		real, err := p.networkName(r.Context(), ref)
+		real, err := p.networkName(ctx, ref)
 		if err != nil {
 			return err
 		}
@@ -167,7 +178,7 @@ func (p *proxy) create(r *http.Request, o object) error {
 		field(o, "NetworkingConfig")["EndpointsConfig"] = renamed
 	}
 	if mode != "" {
-		real, err := p.networkName(r.Context(), mode)
+		real, err := p.networkName(ctx, mode)
 		if err != nil {
 			return err
 		}

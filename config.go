@@ -15,6 +15,7 @@ import (
 
 type role struct {
 	Create bool
+	Manage []string
 	Grants []struct {
 		Targets []string
 		Allow   []string
@@ -33,6 +34,7 @@ type sandbox struct {
 	Share  []string         // exact mount destinations in Parent
 	Roles  []string         `json:"-"`
 	Create bool             `yaml:"-" json:"-"`
+	Manage []string         `yaml:"-" json:"-"`
 	Grants map[string]grant `yaml:"-"`
 }
 
@@ -76,12 +78,14 @@ func (c *config) load(r io.Reader, legacy bool) error {
 	return c.validate()
 }
 
+var serviceActions = []string{"exec", "logs", "start", "stop", "restart"}
+
 func checkActions(ops []string) error {
 	if len(ops) == 0 {
 		return fmt.Errorf("empty allow list")
 	}
 	for _, op := range ops {
-		if !slices.Contains([]string{"exec", "logs", "start", "stop", "restart"}, op) {
+		if !slices.Contains(serviceActions, op) {
 			return fmt.Errorf("invalid grant %q", op)
 		}
 	}
@@ -95,6 +99,11 @@ func (c config) validate() error {
 	for name, role := range c.Roles {
 		if !key.MatchString(name) {
 			return fmt.Errorf("invalid role name %q", name)
+		}
+		for _, target := range role.Manage {
+			if len(target) < 2 || !resource.MatchString(target) || fullID.MatchString(target) {
+				return fmt.Errorf("role %q: manage requires an exact container name, got %q", name, target)
+			}
 		}
 		for _, g := range role.Grants {
 			if len(g.Targets) == 0 {
@@ -144,6 +153,7 @@ func (c config) validate() error {
 // Merge permissions once, never while serving a Docker request.
 func (s *sandbox) addRole(r role) {
 	s.Create = s.Create || r.Create
+	s.Manage = append(s.Manage, r.Manage...)
 	for _, rule := range r.Grants {
 		for _, target := range rule.Targets {
 			g := s.Grants[target]
@@ -157,7 +167,7 @@ func (s *sandbox) addRole(r role) {
 	}
 }
 
-// Pin each assigned name to an exact Docker ID before opening any sockets.
+// Pin grants at startup. Managed names are checked on each request.
 func (c config) resolve(ctx context.Context, engine http.RoundTripper) error {
 	client := proxy{engine: engine}
 	ids := map[string]string{}
@@ -171,9 +181,15 @@ func (c config) resolve(ctx context.Context, engine http.RoundTripper) error {
 		}
 		aliases := map[string]string{}
 		for target, g := range s.Grants {
+			if slices.Contains(s.Manage, target) {
+				return fmt.Errorf("sandbox %q: use either manage or grants for %q", name, target)
+			}
 			id := ids[target]
 			if id == "" {
 				o, err := client.get(ctx, "/containers/"+target+"/json")
+				if err == missing {
+					return fmt.Errorf("sandbox %q: grant target %q does not exist on %s", name, target, c.Engine)
+				}
 				if err != nil {
 					return fmt.Errorf("sandbox %q: cannot resolve target %q: %w", name, target, err)
 				}

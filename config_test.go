@@ -79,6 +79,8 @@ func TestRoles(t *testing.T) {
 
 func TestRejectBadPolicies(t *testing.T) {
 	for _, tc := range [][2]string{
+		{"create: true", "manage: ['*']"},
+		{"create: true", "manage: [" + strings.Repeat("a", 64) + "]"},
 		{"[dev, logs, dev]", "[absent]"},
 		{"[logs, exec, restart]", "[delete]"},
 		{"[api, db]", "[]"},
@@ -102,6 +104,39 @@ func TestRejectBadPolicies(t *testing.T) {
 		if err := c.resolve(t.Context(), fakeEngine(func(*http.Request) *http.Response { return res })); err == nil {
 			t.Error("accepted missing or mismatched target")
 		}
+	}
+}
+
+func TestManage(t *testing.T) {
+	const cfg = `
+engine: /engine
+directory: /sockets
+roles:
+  manager:
+    manage: [internal-mcp-server]
+sandboxes:
+  omc:
+    roles: [manager]
+`
+	var c config
+	if err := c.load(strings.NewReader(cfg), false); err != nil {
+		t.Fatal(err)
+	}
+	// No engine lookup at startup, even when the target does not exist.
+	if err := c.resolve(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	s := c.Sandboxes["omc"]
+	if s.Create || !slices.Equal(s.Manage, []string{"internal-mcp-server"}) {
+		t.Fatal(s)
+	}
+	conflict := strings.Replace(cfg, "manage: [internal-mcp-server]", "manage: [api]\n    grants: [{targets: [api], allow: [logs]}]", 1)
+	var other config
+	if err := other.load(strings.NewReader(conflict), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.resolve(t.Context(), nil); err == nil {
+		t.Fatal("accepted a managed name as a pinned grant")
 	}
 }
 

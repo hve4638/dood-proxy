@@ -5,6 +5,10 @@ roles:
   developer:
     create: true
 
+  # 지정한 이름으로만 생성·관리·삭제. 대상이 없어도 시작할 수 있다.
+  mcp-manager:
+    manage: [internal-mcp-server]
+
   # 아래 역할을 배정하려면 실제 컨테이너 이름으로 바꾼다.
   db-reader:
     grants:

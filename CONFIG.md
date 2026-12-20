@@ -60,9 +60,45 @@ The default value of `roles.<name>.create` is `false`.
 If the value is `true`, the sandbox can create and manage its own child containers and networks.
 It can also inspect local images.
 
-### Existing containers
+### Containers with specific names
+
+The default value of `roles.<name>.manage` is `[]`.
+Use exact Docker names in this list.
+The containers can be absent when dood starts.
+
+This example uses rootless Docker for a user with UID 1000.
+
+```yaml
+engine: /run/user/1000/docker.sock
+directory: /run/user/1000/dood
+
+roles:
+  mcp-manager:
+    manage: [internal-mcp-server]
+
+sandboxes:
+  omc:
+    roles: [mcp-manager]
+```
+
+The agent must specify `--name internal-mcp-server` when it creates the container.
+dood sends the exact name to Docker without a sandbox prefix.
+To restrict creation to this name, omit all roles with `create: true`.
+The name does not restrict which local image the agent can use.
+
+dood checks the current name for each request.
+The agent can read logs, run commands, start, stop, restart, and remove the container.
+These permissions also apply to a replacement that the host creates with the same name.
+The agent cannot manage a container that belongs to another dood sandbox.
+
+Use the name or the full container ID for subsequent commands.
+The output of `docker ps` excludes containers that the host created directly.
+To check a host container, use `docker inspect internal-mcp-server`.
+
+### Grants for existing containers
 
 The default value of `roles.<name>.grants` is `[]`.
+Do not specify the same name in both `manage` and `grants` for one sandbox.
 Each grant requires a `targets` list and an `allow` list.
 Each list must contain at least one item.
 
@@ -103,9 +139,10 @@ If the parent mount is read-only, add `:ro` to the child mount.
 
 Start dood with `./dood config.yaml`.
 dood reads the configuration only at startup.
-It stores the container ID of each target in the assigned roles.
-If a target is missing, dood exits before it opens any sockets.
+For each assigned grant, dood stores the ID of each target container.
+If a grant target is missing, dood exits before it opens any sockets.
 
 A replacement container has a new ID even if its name stays the same.
 If `targets` contains the old ID, replace it with the new ID.
-After a configuration change or a target replacement, restart dood.
+After a configuration change or a grant target replacement, restart dood.
+If only a container in `manage` changes, dood uses the new ID automatically.

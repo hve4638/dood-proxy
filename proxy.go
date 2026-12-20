@@ -133,10 +133,7 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		rp.ModifyResponse = p.list
 		return nil
 	case "POST /containers/create":
-		if !p.Create {
-			return fmt.Errorf("container creation requires a role with create: true")
-		}
-		return edit(r, func(o object) error { return p.create(r, o) })
+		return p.create(r)
 	case "POST /networks/create":
 		if !p.Create {
 			return fmt.Errorf("network creation requires a role with create: true")
@@ -175,7 +172,7 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		}
 		setID(str(net, "Id"))
 		if method == "GET" {
-			rp.ModifyResponse = p.inspect("")
+			rp.ModifyResponse = p.inspect("", "")
 		}
 		return nil
 	case "exec":
@@ -216,8 +213,16 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		}
 		setID(id)
 		switch op {
+		case "": // DELETE
+			if alias != "" {
+				for _, v := range r.URL.Query()["v"] {
+					if v != "0" && v != "false" {
+						return fmt.Errorf("cannot remove volumes of a host container")
+					}
+				}
+			}
 		case "json":
-			rp.ModifyResponse = p.inspect(alias)
+			rp.ModifyResponse = p.inspect(alias, id)
 		case "attach":
 			if upgrade {
 				r.Header.Set("Upgrade", "tcp")
@@ -248,14 +253,36 @@ func (p *proxy) container(ctx context.Context, ref, op string) (id, grantAlias s
 			return "", "", denied
 		}
 	}
-	if !p.Create {
+	var o object
+	// Docker run and exec use the full ID after the initial request by name.
+	if slices.Contains(p.Manage, ref) || len(p.Manage) > 0 && fullID.MatchString(ref) {
+		o, err = p.get(ctx, "/containers/"+ref+"/json")
+	} else if p.Create {
+		o, err = p.lookup(ctx, "containers", ref, "/json")
+	} else {
 		return "", "", denied
 	}
-	o, err := p.lookup(ctx, "containers", ref, "/json")
 	if err != nil {
 		return "", "", err
 	}
-	if str(field(field(o, "Config"), "Labels"), owner) != p.name {
+	id = str(o, "Id")
+	if !fullID.MatchString(id) {
+		return "", "", upstream
+	}
+	name := strings.TrimPrefix(str(o, "Name"), "/")
+	managed := (ref == name || ref == id) && slices.Contains(p.Manage, name)
+	label := str(field(field(o, "Config"), "Labels"), owner)
+	if managed && label == "" {
+		// A host-created service keeps its own mounts and a reduced inspect response.
+		if op == "json" || op == "" || slices.Contains(serviceActions, op) {
+			return id, name, nil
+		}
+		return "", "", denied
+	}
+	if !managed && !p.Create {
+		return "", "", denied
+	}
+	if label != p.name {
 		return "", "", missing
 	}
 	if op == "start" || op == "restart" {
@@ -263,7 +290,7 @@ func (p *proxy) container(ctx context.Context, ref, op string) (id, grantAlias s
 			return "", "", err
 		}
 	}
-	return str(o, "Id"), "", nil
+	return id, "", nil
 }
 
 func (p *proxy) network(ctx context.Context, ref string) (object, error) {
@@ -340,8 +367,14 @@ func (p *proxy) list(res *http.Response) error {
 	}
 	out := []object{}
 	for _, o := range items {
-		if !p.Create || str(field(o, "Labels"), owner) != p.name {
+		if str(field(o, "Labels"), owner) != p.name {
 			continue
+		}
+		if !p.Create {
+			names, _ := o["Names"].([]any)
+			if len(names) != 1 || !slices.Contains(p.Manage, strings.TrimPrefix(fmt.Sprint(names[0]), "/")) {
+				continue
+			}
 		}
 		p.rename(o)
 		out = append(out, o)
@@ -349,7 +382,7 @@ func (p *proxy) list(res *http.Response) error {
 	return replace(res, out)
 }
 
-func (p *proxy) inspect(alias string) func(*http.Response) error {
+func (p *proxy) inspect(alias, id string) func(*http.Response) error {
 	return func(res *http.Response) error {
 		if res.StatusCode != 200 {
 			if alias != "" {
@@ -364,14 +397,13 @@ func (p *proxy) inspect(alias string) func(*http.Response) error {
 			return err
 		}
 		if alias != "" {
-			g := p.Grants[alias]
-			if str(o, "Id") != g.ID {
+			if str(o, "Id") != id {
 				return upstream
 			}
 			// CLI preflight only. Don't expose the service's env or mounts.
 			state := field(o, "State")
 			o = object{
-				"Id": g.ID, "Name": "/" + alias,
+				"Id": id, "Name": "/" + alias,
 				"State":  object{"Running": state["Running"], "Paused": state["Paused"], "Restarting": state["Restarting"], "Status": state["Status"]},
 				"Config": object{"Tty": field(o, "Config")["Tty"]},
 			}
