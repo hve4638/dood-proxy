@@ -79,6 +79,8 @@ func TestRoles(t *testing.T) {
 
 func TestRejectBadPolicies(t *testing.T) {
 	for _, tc := range [][2]string{
+		{"create: true", "permissions: [image.pul]"},
+		{"create: true", "permissions: [volume.prune]"},
 		{"create: true", "manage: ['*']"},
 		{"create: true", "manage: [" + strings.Repeat("a", 64) + "]"},
 		{"[dev, logs, dev]", "[absent]"},
@@ -104,6 +106,39 @@ func TestRejectBadPolicies(t *testing.T) {
 		if err := c.resolve(t.Context(), fakeEngine(func(*http.Request) *http.Response { return res })); err == nil {
 			t.Error("accepted missing or mismatched target")
 		}
+	}
+}
+
+func TestPermissions(t *testing.T) {
+	const cfg = `
+engine: /engine
+directory: /sockets
+roles:
+  puller:
+    permissions: [image.inspect, image.pull]
+  builder:
+    permissions: [image.build]
+  observer:
+    permissions: [container.list, volume.inspect]
+sandboxes:
+  a:
+    roles: [puller, observer]
+  b:
+    roles: [builder]
+`
+	var c config
+	if err := c.load(strings.NewReader(cfg), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.resolve(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	a, b := c.Sandboxes["a"], c.Sandboxes["b"]
+	if !a.image("inspect") || !a.image("pull") || a.image("build") || !a.allows("container.list") || a.allows("container.create") {
+		t.Fatal(a)
+	}
+	if !b.image("build") || b.image("pull") || b.allows("volume.inspect") {
+		t.Fatal(b)
 	}
 }
 

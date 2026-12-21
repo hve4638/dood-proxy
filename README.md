@@ -38,13 +38,11 @@ rootless라면 보통 `/run/user/1000/docker.sock`처럼 사용자 ID가 들어�
 
 기존 에이전트에 연결하려면 `sandboxes.a.parent`에 실제 컨테이너 이름을 적는다.
 `sandboxes.a.share`에는 에이전트 안의 작업 공간 마운트 경로를 적는다.
-샌드박스에서는 pull과 build를 할 수 없으므로 필요한 이미지는 호스트에서 준비한다.
 
 아래 준비 명령은 [예제 설정](example.yaml)으로 테스트할 때만 실행한다.
 
 ```sh
 docker pull docker:cli
-docker pull busybox:1.37
 mkdir -m 700 /tmp/dood-demo
 mkdir /tmp/dood-demo/work
 echo hello > /tmp/dood-demo/work/message
@@ -58,7 +56,8 @@ echo hello > /tmp/dood-demo/work/message
 
 ## 에이전트 연결
 
-기존 에이전트에는 Docker CLI가 필요하다. 아래 예시에서 소켓 디렉터리 마운트와 `DOCKER_HOST`만 적용한다.
+기존 에이전트에는 Docker CLI가 필요하다. 빌드에는 Buildx, Compose에는 Compose 플러그인이 필요하다.
+아래 예시에서 소켓 디렉터리 마운트와 `DOCKER_HOST`만 적용한다.
 원본 Docker 소켓은 연결하지 않는다.
 
 예제를 테스트하려면 대상 호스트의 다른 터미널에서 실행한다.
@@ -100,13 +99,18 @@ docker run --rm -v /tmp:/data:ro busybox:1.37 ls /data
 `sandboxes.a.roles`를 `[developer, db-reader]`로 바꾼다.
 기존 서비스는 목록에 안 나오므로 `docker logs postgres`처럼 이름을 직접 쓴다.
 
-특정 이름으로만 생성과 삭제를 허용하려면 `roles: [mcp-manager]`만 배정한다.
-예제의 `manage: [internal-mcp-server]`는 호스트에서도 같은 이름을 쓴다.
-대상이 없어도 시작할 수 있고, 호스트가 같은 이름으로 만든 컨테이너도 삭제할 수 있다.
-`developer`를 함께 배정하면 다른 이름의 자식도 만들 수 있다.
+예제의 `mcp-manager`는 `internal-mcp-server`라는 컨테이너와 같은 이름의 Compose 프로젝트를 관리한다.
+호스트에서 직접 만든 동명 컨테이너도 삭제할 수 있다. 프로젝트 이름은 `-p`로 지정한다.
+
+```sh
+docker compose -p internal-mcp-server up -d --build
+docker compose -p internal-mcp-server down
+```
 
 - 권한은 소켓별로 합산한다. `parent`는 공유 경로 조회에만 쓴다.
-- `create: true`는 자식 컨테이너와 네트워크 관리, 로컬 이미지 inspect를 허용한다.
+- `create: true`는 샌드박스 안에서 이름 제한 없이 컨테이너, 네트워크, 볼륨을 관리한다.
+- `create: true`와 `manage` 모두 이미지 조회, 다운로드, Dockerfile 빌드를 포함한다.
+- 개별 작업만 허용하려면 `permissions: [image.inspect, image.pull]`처럼 지정한다.
 - `allow`에는 `logs`, `exec`, `start`, `stop`, `restart`를 넣을 수 있다. `exec`로 서비스 내부와 쓰기 가능한 마운트의 파일도 바꿀 수 있다.
 - `targets`는 컨테이너 이름 또는 전체 ID다. 시작할 때 ID를 확정하므로 같은 이름으로 서비스를 다시 만들면 dood도 재시작한다.
 - `share`에는 부모 안의 bind 마운트 지점을 적는다. 예를 들어 `/work/src`는 호스트의 `/tmp/dood-demo/work/src`에 해당한다. 하위 경로는 미리 만들어 둔다.
@@ -114,6 +118,7 @@ docker run --rm -v /tmp:/data:ro busybox:1.37 ls /data
 
 ## 제약
 
-- named volume, privileged, 전역 prune은 막혀 있다. Compose는 로컬 이미지와 bind를 쓰는 기본 up/down을 지원한다.
+- 이미지 태그와 빌드 캐시는 호스트와 공유한다. pull과 build는 다른 서비스가 쓰는 태그도 변경할 수 있다.
+- 기본 Docker BuildKit과 옵션 없는 local named volume을 지원한다. privileged, 전역 prune, 임의 볼륨 드라이버는 차단한다.
 - 공유 경로의 읽기 전용 설정을 유지한다. 하위 경로의 심볼릭 링크는 거부하지만 검사 직후 경로가 바뀌면 막지 못한다.
 - 기본 브리지, 호스트 포트, 이미지 정보를 공유한다. CPU, 메모리, 디스크 총량 제한은 없다.

@@ -82,6 +82,9 @@ func TestMounts(t *testing.T) {
 	p := &proxy{name: "a", sandbox: sandbox{Create: true, Parent: "parent", Share: []string{"/work", "/ro"}}}
 	inspects := 0
 	p.engine = fakeEngine(func(r *http.Request) *http.Response {
+		if r.Method == "GET" && r.URL.Path == "/volumes/dood-a__named" {
+			return reply(200, object{"Name": "dood-a__named", "Driver": "local", "Labels": object{owner: "a"}, "Options": object{"type": "none"}})
+		}
 		if r.Method != "GET" || r.URL.Path != "/containers/parent/json" {
 			t.Fatalf("unexpected %s %s", r.Method, r.URL)
 		}
@@ -288,5 +291,85 @@ func TestTransport(t *testing.T) {
 	p.rename(o)
 	if o["Name"] != "/my-dood-a__app" || field(field(o, "NetworkSettings"), "Networks")["dood-a__net"] != true {
 		t.Fatal(o)
+	}
+}
+
+func TestImagePermissions(t *testing.T) {
+	p := &proxy{name: "a", engine: fakeEngine(func(r *http.Request) *http.Response {
+		switch r.URL.Path {
+		case "/v1.54/images/create":
+			if r.URL.Query().Get("fromImage") != "busybox" {
+				t.Fatal(r.URL)
+			}
+		case "/v1.54/images/busybox/json", "/v1.54/grpc", "/v1.54/session":
+		default:
+			t.Fatal(r.URL)
+		}
+		return reply(200, object{})
+	})}
+	const pull = "/images/create?fromImage=busybox&tag=latest"
+	request(t, p, "POST", pull, "", 403)
+	p.Permissions = []string{"image.pull"}
+	request(t, p, "POST", pull, "", 200)
+	request(t, p, "GET", "/images/busybox/json", "", 403)
+	for _, path := range []string{"/images/create?fromSrc=-", pull + "&fromSrc=-", pull + "&fromImage=other", "/images/load", "/images/prune", "/build/prune"} {
+		request(t, p, "POST", path, "", 403)
+	}
+	request(t, p, "POST", pull, "archive", 403)
+	for _, permission := range []bool{false, true} {
+		if permission {
+			p.Manage = []string{"mcp"}
+		}
+		for _, path := range []string{"/grpc", "/session"} {
+			r := httptest.NewRequest("POST", "/v1.54"+path, nil)
+			r.Header.Set("Upgrade", "h2c")
+			r.Header.Set("Connection", "Upgrade")
+			w := httptest.NewRecorder()
+			p.ServeHTTP(w, r)
+			if (w.Code == 200) != permission {
+				t.Fatal(path, w.Code)
+			}
+		}
+	}
+	request(t, p, "GET", "/images/busybox/json", "", 200)
+	request(t, p, "DELETE", "/images/busybox", "", 403)
+	if !buildRPC("/moby.buildkit.v1.Control/Solve") || buildRPC("/moby.buildkit.v1.Control/Prune") {
+		t.Fatal("unexpected BuildKit policy")
+	}
+}
+
+func TestProjectResources(t *testing.T) {
+	p := &proxy{name: "a", sandbox: sandbox{Manage: []string{"api"}}}
+	p.engine = fakeEngine(func(r *http.Request) *http.Response {
+		switch r.URL.Path {
+		case "/v1.54/volumes/create":
+			var o object
+			if err := decode(r.Body, &o); err != nil || str(o, "Name") != "dood-a__state" || str(field(o, "Labels"), owner) != "a" {
+				t.Fatal(o, err)
+			}
+			return reply(201, o)
+		case "/volumes/dood-a__state":
+			return reply(200, object{"Name": "dood-a__state", "Labels": object{owner: "a", project: "other"}, "Driver": "local"})
+		case "/v1.54/containers/json":
+			return reply(200, []object{
+				{"Names": []string{"/dood-a__app"}, "Labels": object{owner: "a", project: "api"}},
+				{"Names": []string{"/other"}, "Labels": object{owner: "b", project: "api"}},
+				{"Names": []string{"/wrong"}, "Labels": object{owner: "a", project: "api2"}},
+			})
+		default:
+			t.Fatalf("unexpected %s", r.URL)
+		}
+		return nil
+	})
+	const spec = `"Name":"state","Labels":{"com.docker.compose.project":"api"}`
+	request(t, p, "POST", "/volumes/create", "{"+spec+"}", 201)
+	for _, extra := range []string{`"Driver":"remote"`, `"DriverOpts":{"device":"/data"}`} {
+		request(t, p, "POST", "/volumes/create", "{"+spec+","+extra+"}", 403)
+	}
+	request(t, p, "DELETE", "/volumes/state", "", 404)
+	request(t, p, "POST", "/containers/create?name=api", `{"Labels":{"com.docker.compose.project":"other"}}`, 403)
+	body := request(t, p, "GET", "/containers/json", "", 200)
+	if !strings.Contains(body, `"/app"`) || strings.Contains(body, "other") || strings.Contains(body, "wrong") {
+		t.Fatal(body)
 	}
 }

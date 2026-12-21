@@ -14,9 +14,10 @@ import (
 )
 
 type role struct {
-	Create bool
-	Manage []string
-	Grants []struct {
+	Permissions []string
+	Create      bool
+	Manage      []string
+	Grants      []struct {
 		Targets []string
 		Allow   []string
 	}
@@ -30,12 +31,13 @@ type config struct {
 }
 
 type sandbox struct {
-	Parent string
-	Share  []string         // exact mount destinations in Parent
-	Roles  []string         `json:"-"`
-	Create bool             `yaml:"-" json:"-"`
-	Manage []string         `yaml:"-" json:"-"`
-	Grants map[string]grant `yaml:"-"`
+	Permissions []string `yaml:"-" json:"-"`
+	Parent      string
+	Share       []string         // exact mount destinations in Parent
+	Roles       []string         `json:"-"`
+	Create      bool             `yaml:"-" json:"-"`
+	Manage      []string         `yaml:"-" json:"-"`
+	Grants      map[string]grant `yaml:"-"`
 }
 
 type grant struct {
@@ -80,6 +82,31 @@ func (c *config) load(r io.Reader, legacy bool) error {
 
 var serviceActions = []string{"exec", "logs", "start", "stop", "restart"}
 
+var permissions = []string{
+	"image.inspect", "image.pull", "image.build",
+	"network.create", "network.inspect", "network.list", "network.remove",
+	"volume.create", "volume.inspect", "volume.list", "volume.mount", "volume.remove",
+	"container.create", "container.inspect", "container.list", "container.remove",
+	"container.start", "container.stop", "container.restart", "container.kill", "container.rename",
+	"container.logs", "container.exec", "container.attach", "container.wait", "container.resize",
+}
+
+// These permissions cover sandbox-owned resources. Host containers require
+// a separate exact-name match or a pinned grant.
+func (s *sandbox) allows(action string) bool {
+	return s.Create || slices.Contains(s.Permissions, action)
+}
+
+func (s *sandbox) image(action string) bool {
+	return len(s.Manage) != 0 || s.allows("image."+action)
+}
+
+const project = "com.docker.compose.project"
+
+func (s *sandbox) inProject(labels object) bool {
+	return slices.Contains(s.Manage, str(labels, project))
+}
+
 func checkActions(ops []string) error {
 	if len(ops) == 0 {
 		return fmt.Errorf("empty allow list")
@@ -99,6 +126,11 @@ func (c config) validate() error {
 	for name, role := range c.Roles {
 		if !key.MatchString(name) {
 			return fmt.Errorf("invalid role name %q", name)
+		}
+		for _, action := range role.Permissions {
+			if !slices.Contains(permissions, action) {
+				return fmt.Errorf("role %q: unknown permission %q", name, action)
+			}
 		}
 		for _, target := range role.Manage {
 			if len(target) < 2 || !resource.MatchString(target) || fullID.MatchString(target) {
@@ -153,6 +185,7 @@ func (c config) validate() error {
 // Merge permissions once, never while serving a Docker request.
 func (s *sandbox) addRole(r role) {
 	s.Create = s.Create || r.Create
+	s.Permissions = append(s.Permissions, r.Permissions...)
 	s.Manage = append(s.Manage, r.Manage...)
 	for _, rule := range r.Grants {
 		for _, target := range rule.Targets {

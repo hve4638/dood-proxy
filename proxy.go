@@ -45,11 +45,18 @@ func decode(r io.Reader, v any) error {
 }
 
 func (p *proxy) get(ctx context.Context, endpoint string) (object, error) {
+	return p.engineObject(ctx, "GET", endpoint, nil)
+}
+
+func (p *proxy) engineObject(ctx context.Context, method, endpoint string, body io.Reader) (object, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://docker"+endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, method, "http://docker"+endpoint, body)
 	if err != nil {
 		return nil, badRequest
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	res, err := p.engine.RoundTrip(req)
 	if err != nil {
@@ -59,7 +66,7 @@ func (p *proxy) get(ctx context.Context, endpoint string) (object, error) {
 	if res.StatusCode == 404 {
 		return nil, missing
 	}
-	if res.StatusCode != 200 {
+	if res.StatusCode != 200 && res.StatusCode != 201 {
 		return nil, fmt.Errorf("%w: HTTP %d", upstream, res.StatusCode)
 	}
 	var o object
@@ -109,17 +116,47 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		return badRequest
 	}
 	upgrade := strings.EqualFold(r.Header.Get("Upgrade"), "tcp")
+	h2c := strings.EqualFold(r.Header.Get("Upgrade"), "h2c")
 	r.Header.Del("Upgrade")
 	method := r.Method
 	switch method + " " + route {
 	case "HEAD /_ping", "GET /_ping", "GET /version":
+		return nil
+	case "POST /grpc", "POST /session":
+		if !h2c || !p.image("build") {
+			return denied
+		}
+		r.Header.Set("Upgrade", "h2c")
+		if route == "/grpc" {
+			filterBuild(r, rp)
+		}
 		return nil
 	}
 	if route == r.URL.Path {
 		return fmt.Errorf("%w: Docker API v1.40 or newer required", badRequest)
 	}
 	switch method + " " + route {
-	case "GET /containers/json", "GET /networks":
+	case "GET /info":
+		if !p.image("build") {
+			return denied
+		}
+		rp.ModifyResponse = buildInfo
+		return nil
+	case "POST /images/create":
+		// Docker also uses this route for image imports. Allow only pulls.
+		q := r.URL.Query()
+		if !p.image("pull") || q.Get("fromImage") == "" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			return denied
+		}
+		for k := range q {
+			if (k != "fromImage" && k != "tag" && k != "platform") || len(q[k]) != 1 {
+				return denied
+			}
+		}
+		r.URL.RawQuery = q.Encode()
+		return nil
+	case "GET /containers/json", "GET /networks", "GET /volumes":
+		kind := map[string]string{"/containers/json": "container", "/networks": "network", "/volumes": "volume"}[route]
 		// Let Docker filter before applying limits such as docker ps -l.
 		q := r.URL.Query()
 		filters := map[string][]string{}
@@ -130,17 +167,17 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 			r.URL.RawQuery = q.Encode()
 		}
 		// Also enforce ownership on the response, including legacy filter formats.
-		rp.ModifyResponse = p.list
+		rp.ModifyResponse = func(res *http.Response) error { return p.list(res, kind) }
 		return nil
 	case "POST /containers/create":
 		return p.create(r)
 	case "POST /networks/create":
-		if !p.Create {
-			return fmt.Errorf("network creation requires a role with create: true")
-		}
 		return edit(r, p.createNetwork)
+	case "POST /volumes/create":
+		rp.ModifyResponse = p.inspect("", "")
+		return edit(r, p.createVolume)
 	}
-	if p.Create && method == "GET" && route != "/images/json" && strings.HasPrefix(route, "/images/") && strings.HasSuffix(route, "/json") {
+	if p.image("inspect") && method == "GET" && route != "/images/json" && strings.HasPrefix(route, "/images/") && strings.HasSuffix(route, "/json") {
 		return nil
 	}
 	parts := strings.Split(strings.TrimPrefix(route, "/"), "/")
@@ -162,15 +199,27 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		}
 	}
 	switch kind {
-	case "networks":
+	case "networks", "volumes":
 		if op != "" || (method != "GET" && method != "DELETE") {
 			return denied
 		}
-		net, err := p.network(r.Context(), ref)
-		if err != nil {
-			return err
+		action := "inspect"
+		if method == "DELETE" {
+			action = "remove"
 		}
-		setID(str(net, "Id"))
+		if kind == "volumes" {
+			v, err := p.volume(r.Context(), ref, "volume."+action)
+			if err != nil {
+				return err
+			}
+			setID(str(v, "Name"))
+		} else {
+			net, err := p.network(r.Context(), ref, "network."+action)
+			if err != nil {
+				return err
+			}
+			setID(str(net, "Id"))
+		}
 		if method == "GET" {
 			rp.ModifyResponse = p.inspect("", "")
 		}
@@ -200,7 +249,7 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		return nil
 	case "containers":
 		switch method + " " + op {
-		case "GET json", "GET logs", "POST exec", "POST start", "POST stop", "POST restart", "POST wait", "POST attach", "POST resize", "POST kill", "DELETE ":
+		case "GET json", "GET logs", "POST exec", "POST start", "POST stop", "POST restart", "POST wait", "POST attach", "POST resize", "POST kill", "POST rename", "DELETE ":
 			if op != "exec" && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) {
 				return fmt.Errorf("%w: unexpected container operation body", badRequest)
 			}
@@ -213,6 +262,19 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		}
 		setID(id)
 		switch op {
+		case "rename":
+			q := r.URL.Query()
+			name := q.Get("name")
+			if len(q["name"]) != 1 || !resource.MatchString(name) {
+				return badRequest
+			}
+			if _, reserved := p.Grants[name]; reserved {
+				return denied
+			}
+			if !slices.Contains(p.Manage, name) {
+				q.Set("name", p.prefix()+name)
+			}
+			r.URL.RawQuery = q.Encode()
 		case "": // DELETE
 			if alias != "" {
 				for _, v := range r.URL.Query()["v"] {
@@ -253,11 +315,19 @@ func (p *proxy) container(ctx context.Context, ref, op string) (id, grantAlias s
 			return "", "", denied
 		}
 	}
+	action := op
+	switch op {
+	case "json":
+		action = "inspect"
+	case "":
+		action = "remove"
+	}
+	allowed := p.allows("container." + action)
 	var o object
 	// Docker run and exec use the full ID after the initial request by name.
 	if slices.Contains(p.Manage, ref) || len(p.Manage) > 0 && fullID.MatchString(ref) {
 		o, err = p.get(ctx, "/containers/"+ref+"/json")
-	} else if p.Create {
+	} else if allowed || len(p.Manage) > 0 {
 		o, err = p.lookup(ctx, "containers", ref, "/json")
 	} else {
 		return "", "", denied
@@ -270,8 +340,9 @@ func (p *proxy) container(ctx context.Context, ref, op string) (id, grantAlias s
 		return "", "", upstream
 	}
 	name := strings.TrimPrefix(str(o, "Name"), "/")
-	managed := (ref == name || ref == id) && slices.Contains(p.Manage, name)
-	label := str(field(field(o, "Config"), "Labels"), owner)
+	managed := op != "rename" && (ref == name || ref == id) && slices.Contains(p.Manage, name)
+	labels := field(field(o, "Config"), "Labels")
+	label := str(labels, owner)
 	if managed && label == "" {
 		// A host-created service keeps its own mounts and a reduced inspect response.
 		if op == "json" || op == "" || slices.Contains(serviceActions, op) {
@@ -279,7 +350,7 @@ func (p *proxy) container(ctx context.Context, ref, op string) (id, grantAlias s
 		}
 		return "", "", denied
 	}
-	if !managed && !p.Create {
+	if !managed && !allowed && !p.inProject(labels) {
 		return "", "", denied
 	}
 	if label != p.name {
@@ -293,15 +364,16 @@ func (p *proxy) container(ctx context.Context, ref, op string) (id, grantAlias s
 	return id, "", nil
 }
 
-func (p *proxy) network(ctx context.Context, ref string) (object, error) {
-	if !p.Create {
+func (p *proxy) network(ctx context.Context, ref, action string) (object, error) {
+	if !p.allows(action) && len(p.Manage) == 0 {
 		return nil, denied
 	}
 	o, err := p.lookup(ctx, "networks", ref, "")
 	if err != nil {
 		return nil, err
 	}
-	if str(field(o, "Labels"), owner) != p.name {
+	labels := field(o, "Labels")
+	if str(labels, owner) != p.name || !p.allows(action) && !p.inProject(labels) {
 		return nil, missing
 	}
 	return o, nil
@@ -356,13 +428,19 @@ func replace(res *http.Response, v any) error {
 	return nil
 }
 
-func (p *proxy) list(res *http.Response) error {
+func (p *proxy) list(res *http.Response, kind string) error {
 	if res.StatusCode != 200 {
 		return nil
 	}
 	defer res.Body.Close()
 	var items []object
-	if err := decode(res.Body, &items); err != nil {
+	if kind == "volume" {
+		var result struct{ Volumes []object }
+		if err := decode(res.Body, &result); err != nil {
+			return err
+		}
+		items = result.Volumes
+	} else if err := decode(res.Body, &items); err != nil {
 		return err
 	}
 	out := []object{}
@@ -370,21 +448,24 @@ func (p *proxy) list(res *http.Response) error {
 		if str(field(o, "Labels"), owner) != p.name {
 			continue
 		}
-		if !p.Create {
+		if !p.allows(kind+".list") && !p.inProject(field(o, "Labels")) {
 			names, _ := o["Names"].([]any)
-			if len(names) != 1 || !slices.Contains(p.Manage, strings.TrimPrefix(fmt.Sprint(names[0]), "/")) {
+			if kind != "container" || len(names) != 1 || !slices.Contains(p.Manage, strings.TrimPrefix(fmt.Sprint(names[0]), "/")) {
 				continue
 			}
 		}
 		p.rename(o)
 		out = append(out, o)
 	}
+	if kind == "volume" {
+		return replace(res, object{"Volumes": out})
+	}
 	return replace(res, out)
 }
 
 func (p *proxy) inspect(alias, id string) func(*http.Response) error {
 	return func(res *http.Response) error {
-		if res.StatusCode != 200 {
+		if res.StatusCode != 200 && res.StatusCode != 201 {
 			if alias != "" {
 				defer res.Body.Close()
 				return replace(res, object{"message": "dood: cannot inspect delegated service"})
@@ -415,6 +496,13 @@ func (p *proxy) inspect(alias, id string) func(*http.Response) error {
 }
 
 func (p *proxy) rename(o object) {
+	if mounts, ok := o["Mounts"].([]any); ok {
+		for _, v := range mounts {
+			if m, ok := v.(object); ok && str(m, "Type") == "volume" {
+				m["Name"] = p.logical(str(m, "Name"))
+			}
+		}
+	}
 	if name := str(o, "Name"); name != "" {
 		if base, ok := strings.CutPrefix(name, "/"); ok {
 			o["Name"] = "/" + p.logical(base)

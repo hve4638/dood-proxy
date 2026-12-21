@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -93,6 +94,9 @@ func hostOptions(h object) error {
 }
 
 func (p *proxy) createNetwork(o object) error {
+	if !p.allows("network.create") && !p.inProject(field(o, "Labels")) {
+		return denied
+	}
 	if err := exactKeys(o, "Labels", "Name", "Driver", "Options", "ConfigFrom", "IPAM"); err != nil {
 		return err
 	}
@@ -123,20 +127,23 @@ func (p *proxy) create(r *http.Request) error {
 	if len(q["name"]) > 1 || name != "" && !resource.MatchString(name) {
 		return badRequest
 	}
-	// Managed containers use their exact host names, even with a developer role.
-	if !slices.Contains(p.Manage, name) {
-		if !p.Create {
-			return fmt.Errorf("container creation requires a permitted name or create: true")
+	if _, reserved := p.Grants[name]; reserved {
+		return fmt.Errorf("name %s reserved for grant", name)
+	}
+	return edit(r, func(o object) error {
+		// Only explicit container names can address a host service. Compose
+		// resources stay in this sandbox even when the project name matches.
+		exact := slices.Contains(p.Manage, name)
+		labels := field(o, "Labels")
+		if !p.allows("container.create") && !p.inProject(labels) && !(exact && str(labels, project) == "") {
+			return fmt.Errorf("container name or Compose project not permitted")
 		}
-		if _, reserved := p.Grants[name]; reserved {
-			return fmt.Errorf("name %s reserved for grant", name)
-		}
-		if name != "" {
+		if name != "" && !exact {
 			q.Set("name", p.prefix()+name)
 		}
-	}
-	r.URL.RawQuery = q.Encode()
-	return edit(r, func(o object) error { return p.containerOptions(r.Context(), o) })
+		r.URL.RawQuery = q.Encode()
+		return p.containerOptions(r.Context(), o)
+	})
 }
 
 func (p *proxy) containerOptions(ctx context.Context, o object) error {
@@ -155,7 +162,7 @@ func (p *proxy) containerOptions(ctx context.Context, o object) error {
 		return err
 	}
 	if len(field(o, "Volumes")) > 0 {
-		return fmt.Errorf("only bind mounts supported")
+		return fmt.Errorf("use an explicit bind mount or a named volume")
 	}
 	nets := field(field(o, "NetworkingConfig"), "EndpointsConfig")
 	renamed := object{}
@@ -194,32 +201,87 @@ func (p *proxy) networkName(ctx context.Context, ref string) (string, error) {
 	case "host":
 		return "", fmt.Errorf("host networking disabled")
 	}
-	o, err := p.network(ctx, ref)
+	o, err := p.network(ctx, ref, "network.inspect")
 	if err != nil {
 		return "", err
 	}
 	return str(o, "Name"), nil
 }
 
+func (p *proxy) createVolume(o object) error {
+	if !p.allows("volume.create") && !p.inProject(field(o, "Labels")) {
+		return denied
+	}
+	name, driver := str(o, "Name"), str(o, "Driver")
+	if !resource.MatchString(name) || (driver != "" && driver != "local") {
+		return fmt.Errorf("only named local volumes supported")
+	}
+	if err := keep(o, "Name", "Driver", "Labels"); err != nil {
+		return err
+	}
+	p.label(o)
+	o["Name"] = p.prefix() + name
+	return nil
+}
+
+func (p *proxy) volume(ctx context.Context, name, action string) (object, error) {
+	if !resource.MatchString(name) || !p.allows(action) && len(p.Manage) == 0 {
+		return nil, denied
+	}
+	o, err := p.get(ctx, "/volumes/"+p.prefix()+name)
+	// Pre-create implicit volumes so Docker cannot create an unlabelled volume.
+	if err == missing && action == "volume.mount" && p.allows("volume.create") && p.allows(action) {
+		v := object{"Name": name}
+		if err := p.createVolume(v); err != nil {
+			return nil, err
+		}
+		body, errJSON := json.Marshal(v)
+		if errJSON != nil {
+			return nil, errJSON
+		}
+		o, err = p.engineObject(ctx, "POST", "/volumes/create", bytes.NewReader(body))
+	}
+	if err != nil {
+		return nil, err
+	}
+	labels := field(o, "Labels")
+	if str(o, "Name") != p.prefix()+name || str(labels, owner) != p.name || !p.allows(action) && !p.inProject(labels) {
+		return nil, missing
+	}
+	if str(o, "Driver") != "local" || len(field(o, "Options")) != 0 {
+		return nil, denied
+	}
+	return o, nil
+}
+
 func (p *proxy) mounts(ctx context.Context, h object) error {
+	var parent object
+	source := func(src string, ro bool, volume bool) (string, error) {
+		if volume {
+			o, err := p.volume(ctx, src, "volume.mount")
+			return str(o, "Name"), err
+		}
+		if len(p.Share) == 0 {
+			return "", fmt.Errorf("no workspace shared")
+		}
+		if parent == nil {
+			var err error
+			parent, err = p.get(ctx, "/containers/"+p.Parent+"/json")
+			if err != nil {
+				return "", fmt.Errorf("parent inspect: %w", err)
+			}
+		}
+		return p.translate(parent, src, ro)
+	}
 	binds, _ := h["Binds"].([]any)
 	mounts, _ := h["Mounts"].([]any)
-	if len(binds)+len(mounts) == 0 {
-		return nil
-	}
-	if len(p.Share) == 0 {
-		return fmt.Errorf("no workspace shared")
-	}
-	parent, err := p.get(ctx, "/containers/"+p.Parent+"/json")
-	if err != nil {
-		return fmt.Errorf("parent inspect: %w", err)
-	}
 	for i, raw := range binds {
 		parts := strings.Split(fmt.Sprint(raw), ":")
 		if len(parts) < 2 || len(parts) > 3 || (len(parts) == 3 && parts[2] != "ro" && parts[2] != "rw") {
 			return fmt.Errorf("expected source:target[:ro|rw]")
 		}
-		parts[0], err = p.translate(parent, parts[0], len(parts) == 3 && parts[2] == "ro")
+		var err error
+		parts[0], err = source(parts[0], len(parts) == 3 && parts[2] == "ro", !filepath.IsAbs(parts[0]))
 		if err != nil {
 			return err
 		}
@@ -227,17 +289,22 @@ func (p *proxy) mounts(ctx context.Context, h object) error {
 	}
 	for _, raw := range mounts {
 		m, _ := raw.(object)
-		if err := exactKeys(m, "Type", "Source", "ReadOnly", "BindOptions"); err != nil {
+		if err := exactKeys(m, "Type", "Source", "ReadOnly", "BindOptions", "VolumeOptions"); err != nil {
 			return err
 		}
 		options := field(m, "BindOptions")
 		if err := exactKeys(options, "Propagation", "ReadOnlyNonRecursive"); err != nil {
 			return err
 		}
-		if str(m, "Type") != "bind" || str(options, "Propagation") != "" || options["ReadOnlyNonRecursive"] == true {
-			return fmt.Errorf("only ordinary bind mounts supported")
+		typ := str(m, "Type")
+		if typ != "volume" && typ != "bind" || str(options, "Propagation") != "" || options["ReadOnlyNonRecursive"] == true {
+			return fmt.Errorf("only ordinary bind mounts and named volumes supported")
 		}
-		m["Source"], err = p.translate(parent, str(m, "Source"), m["ReadOnly"] == true)
+		if err := keep(field(m, "VolumeOptions"), "NoCopy"); err != nil {
+			return err
+		}
+		var err error
+		m["Source"], err = source(str(m, "Source"), m["ReadOnly"] == true, typ == "volume")
 		if err != nil {
 			return err
 		}

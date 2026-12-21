@@ -84,6 +84,9 @@ deny manager create dood-test:local echo unexpected
 deny manager create --name "${managed:?}-other" dood-test:local echo unexpected
 deny manager create --name "${managed:?}" -v /etc:/etc-test dood-test:local echo unexpected
 deny manager network create "${tag:?}-unwanted"
+deny manager volume create "${tag:?}-unwanted"
+deny manager network create --label com.docker.compose.project=other "${tag:?}-other"
+deny manager create --name other --label com.docker.compose.project=other dood-test:local echo unexpected
 deny manager stop "${service:?}"
 mid=$(manager run -d --name "${managed:?}" dood-test:local sh -c 'echo ready; sleep 300')
 [[ $(engine inspect -f '{{.Name}}' "${mid:?}") == "/${managed:?}" ]]
@@ -100,6 +103,48 @@ engine run -d --name "${managed:?}" dood-test:local sleep 300 >/dev/null
 manager rm -f "${managed:?}" >/dev/null
 [[ $(manager run --rm --name "${managed:?}" dood-test:local echo recreated) == recreated ]]
 engine rm -f "${mid:?}" >/dev/null
+
+# No registry is required. Use the test image in the same disposable engine.
+mkdir "${tmp:?}/app"
+cat >"${tmp:?}/app/Dockerfile" <<'EOF'
+FROM dood-test:local
+COPY marker /marker
+RUN ["cat", "/marker"]
+CMD ["sleep", "300"]
+EOF
+echo first >"${tmp:?}/app/marker"
+manager build -q -t "${managed:?}:test" "${tmp:?}/app"
+deny manager buildx prune -af
+deny reader build -q -t "${managed:?}:forbidden" "${tmp:?}/app"
+cat >"${tmp:?}/app/compose.yaml" <<'EOF'
+services:
+  app:
+    build: .
+    volumes: ["state:/state"]
+volumes:
+  state:
+EOF
+project() { manager compose -p "${managed:?}" -f "${tmp:?}/app/compose.yaml" "$@"; }
+project build
+project up -d
+project exec -T app sh -c 'cat /marker > /state/data'
+first=$(project ps -q app)
+project up -d -t 0
+[[ $(project ps -q app) == "${first:?}" ]]
+echo second >"${tmp:?}/app/marker"
+project up -d --build -t 0
+[[ $(project ps -q app) != "${first:?}" ]]
+[[ $(project exec -T app cat /marker) == second && $(project exec -T app cat /state/data) == first ]]
+deny b stop "$(project ps -q app)"
+deny b volume inspect "${managed:?}_state"
+project down -v -t 0
+[[ -z $(manager volume ls -q) && -z $(manager ps -aq) ]]
+b volume create data
+a run --rm -v data:/data dood-test:local sh -c 'echo private > /data/test'
+b run --rm --mount type=volume,src=data,dst=/data dood-test:local sh -c 'test ! -e /data/test'
+a volume rm data
+b volume rm data
+
 aid=$(a run -d --name db dood-test:local sleep 300)
 bid=$(b run -d --name db dood-test:local sleep 300)
 [[ ${aid:?} != "${bid:?}" && $(a ps --format '{{.Names}}') == db ]]

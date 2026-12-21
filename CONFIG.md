@@ -54,17 +54,18 @@ A sandbox without roles has no permissions to manage containers or networks.
 dood combines the permissions of all roles for each sandbox.
 For example, `create: false` in one role cannot cancel `create: true` in another role.
 
-### Child containers
+### General development
 
 The default value of `roles.<name>.create` is `false`.
-If the value is `true`, the sandbox can create and manage its own child containers and networks.
-It can also inspect local images.
+If the value is `true`, the sandbox can manage its containers, networks, and local named volumes.
+It can also inspect, pull, and build images.
 
-### Containers with specific names
+### Named containers and Compose projects
 
 The default value of `roles.<name>.manage` is `[]`.
-Use exact Docker names in this list.
-The containers can be absent when dood starts.
+Each entry specifies a container name and a Compose project name.
+The containers can be absent at startup.
+This role also permits image inspection, pulls, and builds.
 
 This example uses rootless Docker for a user with UID 1000.
 
@@ -81,10 +82,9 @@ sandboxes:
     roles: [mcp-manager]
 ```
 
-The agent must specify `--name internal-mcp-server` when it creates the container.
+For a standalone container, use `docker run --name internal-mcp-server IMAGE`.
 dood sends the exact name to Docker without a sandbox prefix.
-To restrict creation to this name, omit all roles with `create: true`.
-The name does not restrict which local image the agent can use.
+To keep the name restriction, omit `create: true` and `container.create` from all assigned roles.
 
 dood checks the current name for each request.
 The agent can read logs, run commands, start, stop, restart, and remove the container.
@@ -94,6 +94,49 @@ The agent cannot manage a container that belongs to another dood sandbox.
 Use the name or the full container ID for subsequent commands.
 The output of `docker ps` excludes containers that the host created directly.
 To check a host container, use `docker inspect internal-mcp-server`.
+
+For Compose, set the project name explicitly.
+
+```sh
+docker compose -p internal-mcp-server up -d --build
+docker compose -p internal-mcp-server down
+```
+
+dood checks the `com.docker.compose.project` label.
+The project can contain multiple services with different names.
+dood adds a sandbox prefix to the resource names unless a container has an exact managed name.
+The agent can manage project resources that this sandbox created.
+Use local named volumes without driver options.
+
+### Individual permissions
+
+The default value of `roles.<name>.permissions` is `[]`.
+Use individual permissions when a role needs only part of the development permissions.
+For example, `permissions: [image.inspect, image.pull]` lets the agent prepare images without starting containers.
+
+Use the resource and operation together, as in `volume.create`.
+
+| Resource | Operations |
+|---|---|
+| `image` | `inspect`, `pull`, `build` |
+| `container` | `create`, `inspect`, `list`, `start`, `stop`, `restart`, `kill`, `remove`, `rename`, `logs`, `exec`, `attach`, `wait`, `resize` |
+| `network` | `create`, `inspect`, `list`, `remove` |
+| `volume` | `create`, `inspect`, `list`, `mount`, `remove` |
+
+Container, network, and volume permissions apply only to resources that the sandbox owns.
+One CLI command can require several operations.
+For example, the Docker CLI can inspect a container before it runs `docker exec`.
+
+### Shared images
+
+The host and all sandboxes share image tags and the build cache.
+A pull or a build can replace an existing tag.
+The names in `manage` do not restrict image names or build inputs.
+Use distinct tags for different projects.
+
+Use the default Docker BuildKit driver.
+The build permission lets BuildKit fetch base images and export build results.
+dood checks the BuildKit operations but does not inspect the build instructions or export destinations.
 
 ### Grants for existing containers
 
