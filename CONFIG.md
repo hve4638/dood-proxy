@@ -180,12 +180,27 @@ If the parent mount is read-only, add `:ro` to the child mount.
 
 ## Configuration changes
 
-Start dood with `./dood config.yaml`.
-dood reads the configuration only at startup.
-For each assigned grant, dood stores the ID of each target container.
-If a grant target is missing, dood exits before it opens any sockets.
+Run `dood start` to start a transient systemd service.
+Use `dood start ./config.yaml` to specify a configuration file.
+Run `dood ./config.yaml` to start dood in the foreground.
+At startup, dood stores the ID of each assigned grant target.
+If a target is missing, dood exits before it opens any sockets.
+
+Run `dood reload` as the user that started the service.
+For a foreground process, send `SIGHUP`.
+Check the service log for `configuration reloaded` or `reload failed`.
+The command returns after it sends the signal.
+If the reload fails, all sandboxes keep their previous permissions.
+
+A reload updates roles, sandbox role assignments, `parent`, and `share` for new requests.
+You can also add or remove sandboxes.
+dood closes the sockets of removed sandboxes.
+The other sandboxes keep their socket files, active requests, and open exec sessions.
+Run `dood restart` if you change `engine` or `directory`.
+A restart replaces the socket files.
+If you mount a socket file directly, mount the new file after a restart.
 
 A replacement container has a new ID even if its name stays the same.
 If `targets` contains the old ID, replace it with the new ID.
-After a configuration change or a grant target replacement, restart dood.
+Reload the configuration to update grant target IDs.
 If only a container in `manage` changes, dood uses the new ID automatically.

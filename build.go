@@ -12,7 +12,7 @@ import (
 
 // Buildx upgrades /grpc to a multiplexed BuildKit connection. Filter each
 // RPC so a build permission does not also grant access to cache pruning.
-func filterBuild(r *http.Request, rp *httputil.ReverseProxy) {
+func (p *proxy) filterBuild(r *http.Request, rp *httputil.ReverseProxy) {
 	var engine net.Conn
 	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { engine = info.Conn }}
 	*r = *r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
@@ -30,12 +30,12 @@ func filterBuild(r *http.Request, rp *httputil.ReverseProxy) {
 		}
 		front, back := net.Pipe()
 		res.Body = front
-		go serveBuild(back, cc)
+		go p.serveBuild(back, cc)
 		return nil
 	}
 }
 
-func serveBuild(conn net.Conn, cc *http2.ClientConn) {
+func (p *proxy) serveBuild(conn net.Conn, cc *http2.ClientConn) {
 	defer conn.Close()
 	defer cc.Close()
 	proxy := &httputil.ReverseProxy{Transport: cc, Rewrite: func(pr *httputil.ProxyRequest) {
@@ -43,7 +43,9 @@ func serveBuild(conn net.Conn, cc *http2.ClientConn) {
 		pr.Out.URL.Host = "docker"
 	}}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || !buildRPC(r.URL.Path) {
+		// One upgraded connection can carry new builds after a reload.
+		s := p.policy()
+		if !s.image("build") || r.Method != "POST" || !buildRPC(r.URL.Path) {
 			w.Header().Set("Content-Type", "application/grpc")
 			w.Header().Set("Grpc-Status", "7") // PermissionDenied
 			w.Header().Set("Grpc-Message", "dood: unsupported BuildKit operation")

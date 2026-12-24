@@ -212,8 +212,13 @@ engine rename "${service:?}" "${svc:?}-old"
 replacement=$(engine run -d --name "${svc:?}" dood-test:local sh -c 'echo replacement; sleep 300')
 [[ $(reader logs "${svc:?}") == ready ]]
 deny reader logs "${replacement:?}"
-stop_proxy
-start_proxy
-[[ $(reader logs "${svc:?}") == replacement ]]
+socket="${tmp:?}/sockets/${tag:?}-reader/docker.sock"
+inode=$(stat -c %i "${socket:?}")
+kill -HUP "${pid:?}"
+for i in {1..50}; do
+  if [[ $(reader logs "${svc:?}") == replacement ]]; then break; fi
+  sleep .1
+done
+[[ $(reader logs "${svc:?}") == replacement && $(stat -c %i "${socket:?}") == "${inode:?}" ]]
 engine rm -f "${bid:?}" "${parent:?}" "${service:?}" "${replacement:?}" >/dev/null
 echo "PASS host ${root:?}"

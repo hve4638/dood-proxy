@@ -1,66 +1,100 @@
 # dood
 
-dood는 Docker 데몬이 실행되는 Linux 호스트에서 띄운다.
-대상 호스트에는 실행 파일과 YAML 설정 파일만 있으면 된다. Go는 빌드할 때만 필요하다.
+Docker 데몬이 있는 Linux 호스트에서 실행한다. 컨테이너에는 dood가 만든 소켓을 연결한다.
 
-## 빌드 및 전송
+## 설치
 
-대상 호스트에서 `uname -m`으로 CPU 아키텍처를 확인한다.
-`x86_64`면 `GOARCH=amd64`, `aarch64`면 `GOARCH=arm64`를 쓴다.
+설치 스크립트는 GitHub의 최신 Linux x86-64 릴리스를 받는다. 첫 릴리스 전에는 아래의 직접 빌드 방법을 쓴다.
+Bash, curl, GNU coreutils, tar, gzip이 필요하다.
+시작과 중지 명령은 systemd와 외부 `kill` 명령을 쓴다.
 
-빌드할 컴퓨터의 저장소 루트에서 실행한다. Go 1.25.13 이상이 필요하다.
-`user@host`는 대상 호스트의 SSH 접속 정보로 바꾼다.
+일반 계정에서 설치한다.
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dood .
-ssh user@host 'mkdir -p -m 700 dood-app'
-scp dood example.yaml user@host:dood-app/
+curl -fsSL https://raw.githubusercontent.com/hve4638/dood-proxy/main/install.sh | bash
 ```
 
-대상 호스트에서 직접 빌드할 때는 저장소 루트에서 `CGO_ENABLED=0 go build -o dood .`만 실행한다.
-아래의 `cd ~/dood-app`은 생략한다.
-
-## 대상 호스트에서 실행
-
-Docker에 접근할 수 있는 계정으로 실행한다. 처음 한 번만 예제 설정을 복사한다.
+시스템 전체에 설치하려면 다음 명령을 쓴다.
 
 ```sh
-cd ~/dood-app
-chmod +x dood
-cp -n example.yaml config.yaml
+curl -fsSL https://raw.githubusercontent.com/hve4638/dood-proxy/main/install.sh | sudo bash
+```
+
+| 실행 계정 | 실행 파일 | 기본 설정 | 기본 소켓 디렉터리 |
+|---|---|---|---|
+| 사용자 | `~/.local/bin/dood` | `~/.config/dood/config.yaml` | `/run/user/<UID>/dood` |
+| root | `/usr/local/bin/dood` | `/etc/dood/config.yaml` | `/run/dood` |
+
+`XDG_CONFIG_HOME`을 지정하면 사용자 설정은 그 아래 `dood/config.yaml`에 저장된다.
+설치 경로가 PATH에 없으면 설치 마지막에 출력된 전체 경로를 쓴다.
+Debian, Red Hat 계열, NixOS에서 같은 설치 스크립트를 쓴다. 패키지 관리자와 셸 설정은 건드리지 않는다.
+
+## 설정과 실행
+
+설치 시 기존 설정을 유지한다. 처음 만든 설정의 샌드박스 `a`에는 권한이 없다.
+설정 파일에서 `engine`이 사용할 Docker 소켓인지 확인한다.
+
+```sh
 docker context inspect --format '{{.Endpoints.docker.Host}}'
 ```
 
-`config.yaml`의 `engine`에는 소켓 주소에서 `unix://`를 뺀 절대 경로를 적는다.
-예제는 rootful 기본값인 `/var/run/docker.sock`을 쓴다.
-rootless라면 보통 `/run/user/1000/docker.sock`처럼 사용자 ID가 들어간다.
-`DOCKER_HOST`를 따로 지정했다면 그 주소를 기준으로 한다.
+출력에서 `unix://`를 뺀 절대 경로를 쓴다. `DOCKER_HOST`를 따로 지정했다면 그 값을 기준으로 한다.
+rootless Docker는 보통 `/run/user/1000/docker.sock`, rootful Docker는 `/run/docker.sock`을 쓴다.
+dood 실행 계정이 해당 소켓에 접근할 수 있어야 한다.
 
-기존 에이전트에 연결하려면 `sandboxes.a.parent`에 실제 컨테이너 이름을 적는다.
-`sandboxes.a.share`에는 에이전트 안의 작업 공간 마운트 경로를 적는다.
+예를 들어 에이전트가 자체 컨테이너를 만들게 하려면 처음 만든 설정에서 `roles: []`를 `roles: [developer]`로 바꾼다.
+기존 설정 파일을 쓰려면 `dood start ./config.yaml`처럼 경로를 지정한다.
 
-아래 준비 명령은 [예제 설정](example.yaml)으로 테스트할 때만 실행한다.
+| 작업 | 사용자 | 시스템 |
+|---|---|---|
+| 시작 | `dood start` | `sudo /usr/local/bin/dood start` |
+| 상태 | `dood status` | `sudo /usr/local/bin/dood status` |
+| 설정 갱신 | `dood reload` | `sudo /usr/local/bin/dood reload` |
+| 로그 | `journalctl --user -u dood -f` | `sudo journalctl -u dood -f` |
+| 중지 | `dood stop` | `sudo /usr/local/bin/dood stop` |
 
-```sh
-docker pull docker:cli
-mkdir -m 700 /tmp/dood-demo
-mkdir /tmp/dood-demo/work
-echo hello > /tmp/dood-demo/work/message
-```
+`start`는 systemd 임시 서비스를 만든다. 터미널을 닫아도 계속 실행되지만 재부팅 후 자동으로 시작하지 않는다.
+사용자 서비스는 마지막 로그인 세션이 끝날 때 종료될 수 있다.
+포그라운드에서 직접 실행하려면 `dood ./config.yaml`을 쓴다.
 
-대상 호스트에서 dood를 실행한다. 이 터미널은 열어 둔다.
+## 업데이트
 
-```sh
-./dood config.yaml
-```
+`dood update`는 GitHub 최신 릴리스의 SHA-256 체크섬을 확인하고 호출한 실행 파일을 교체한다.
+시스템 설치는 `sudo /usr/local/bin/dood update`를 쓴다. `dood version`은 디스크에 있는 버전을 표시한다.
+
+실행 중인 서비스에는 `dood restart` 또는 `sudo /usr/local/bin/dood restart`로 새 버전을 적용한다.
+재시작하면 소켓 파일이 교체된다. 소켓 파일만 마운트한 컨테이너는 새 파일을 다시 마운트해야 한다.
+설정만 바꿨을 때는 `dood reload`를 쓴다.
 
 ## 에이전트 연결
 
-기존 에이전트에는 Docker CLI가 필요하다. 빌드에는 Buildx, Compose에는 Compose 플러그인이 필요하다.
-아래 예시에서 소켓 디렉터리 마운트와 `DOCKER_HOST`만 적용한다.
-원본 Docker 소켓은 연결하지 않는다.
+에이전트에 Docker CLI가 필요하다. 빌드에는 Buildx, Compose에는 Compose 플러그인도 필요하다.
+다음 명령은 사용자 모드의 기본 소켓 디렉터리를 쓴다. 시스템 모드라면 `src=/run/dood/a`를 쓴다.
 
-예제를 테스트하려면 대상 호스트의 다른 터미널에서 실행한다.
+```sh
+docker run --rm -it --name agent-a \
+  --mount "type=bind,src=/run/user/$(id -u)/dood/a,dst=/dood,readonly" \
+  -e DOCKER_HOST=unix:///dood/docker.sock docker:cli sh
+```
+
+소켓 권한은 0600이다. 접근이 안 되면 호스트에서 본 에이전트의 UID와 dood 실행 계정의 UID를 확인한다.
+
+## 직접 빌드와 테스트
+
+Go 1.25.13 이상이 필요하다. 릴리스 전에는 저장소 루트에서 다음 명령으로 테스트할 수 있다.
+[예제 설정](example.yaml)은 rootful Docker의 기본 소켓을 쓴다. 필요하면 복사한 설정에서 `engine`을 수정한다.
+
+```sh
+CGO_ENABLED=0 go build -o dood .
+cp -n example.yaml config.yaml
+mkdir -m 700 /tmp/dood-demo
+mkdir /tmp/dood-demo/work
+echo hello > /tmp/dood-demo/work/message
+./dood start ./config.yaml
+```
+
+이미 dood가 실행 중이면 이 테스트에 별도 호스트를 사용하거나 `./dood ./config.yaml`로 포그라운드에서 실행한다.
+테스트용 샌드박스를 시작한다.
 
 ```sh
 docker run --rm -it --name agent-a \
@@ -70,9 +104,7 @@ docker run --rm -it --name agent-a \
   -w /work docker:cli sh
 ```
 
-소켓은 0600이다. 접근이 안 되면 호스트에서 본 샌드박스 사용자의 UID와 dood 실행 계정의 UID를 확인한다.
-
-## 테스트용 샌드박스에서 확인
+샌드박스 안에서 확인한다.
 
 ```sh
 docker run --rm -v /work:/data:ro busybox:1.37 cat /data/message
@@ -91,7 +123,21 @@ docker run --rm -v /tmp:/data:ro busybox:1.37 ls /data
 
 ## 권한 변경
 
-대상 호스트에서 `config.yaml`을 수정하고 dood를 재시작한다.
+호스트에서 실행 중인 서비스가 읽는 설정 파일을 수정한다. 사용자 모드에서는 다음 명령으로 적용한다.
+
+```sh
+dood reload
+journalctl --user -u dood -n 10 --no-pager
+```
+
+`reload`는 systemd를 통해 dood에 SIGHUP을 보낸다. 포그라운드로 실행 중이면 프로세스에 직접 SIGHUP을 보낸다.
+명령은 신호를 보내면 끝난다. 적용 결과는 dood 로그에서 확인한다.
+`configuration reloaded`가 나오면 다음 요청부터 새 권한을 쓴다.
+`reload failed`가 나오면 모든 샌드박스가 기존 권한을 유지한다.
+역할, `parent`, `share` 변경과 샌드박스 추가·삭제를 지원한다.
+설정에 남아 있는 샌드박스는 기존 소켓, 진행 중인 요청, 열린 exec 세션을 유지한다.
+삭제한 샌드박스의 소켓은 닫힌다. `engine`이나 `directory`를 변경하면 `dood restart`가 필요하다.
+
 전체 설정 항목과 기본값은 [CONFIG.md](CONFIG.md)에 있다.
 [example.yaml](example.yaml) 기준으로 a는 자식을 만들 수 있고 b는 권한이 없다.
 
@@ -112,7 +158,7 @@ docker compose -p internal-mcp-server down
 - `create: true`와 `manage` 모두 이미지 조회, 다운로드, Dockerfile 빌드를 포함한다.
 - 개별 작업만 허용하려면 `permissions: [image.inspect, image.pull]`처럼 지정한다.
 - `allow`에는 `logs`, `exec`, `start`, `stop`, `restart`를 넣을 수 있다. `exec`로 서비스 내부와 쓰기 가능한 마운트의 파일도 바꿀 수 있다.
-- `targets`는 컨테이너 이름 또는 전체 ID다. 시작할 때 ID를 확정하므로 같은 이름으로 서비스를 다시 만들면 dood도 재시작한다.
+- `targets`는 컨테이너 이름 또는 전체 ID다. 같은 이름으로 서비스를 다시 만들면 `reload`로 ID를 갱신한다.
 - `share`에는 부모 안의 bind 마운트 지점을 적는다. 예를 들어 `/work/src`는 호스트의 `/tmp/dood-demo/work/src`에 해당한다. 하위 경로는 미리 만들어 둔다.
 - 구형 JSON 설정은 모든 샌드박스에 자식 생성 권한을 준다.
 

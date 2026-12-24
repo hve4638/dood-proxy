@@ -1,12 +1,103 @@
 package main
 
 import (
+	"bufio"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestReload(t *testing.T) {
+	const initial = "engine: /engine\ndirectory: /sockets\nsandboxes: {a: {}}\n"
+	const enabled = "engine: /engine\ndirectory: /sockets\nsandboxes: {a: {roles: [dev], share: [/work]}, b: {}}\nroles: {dev: {create: true}}\n"
+	engine := fakeEngine(func(r *http.Request) *http.Response {
+		if r.URL.Path == "/containers/missing/json" {
+			return reply(404, nil)
+		}
+		return reply(200, object{})
+	})
+	dir := t.TempDir()
+	path := dir + "/config.yaml"
+	d := daemon{engine: engine, servers: map[string]*http.Server{}, failed: make(chan error, 1)}
+	defer d.close()
+	reload := func(data string) error {
+		t.Helper()
+		data = strings.Replace(data, "/sockets", dir, 1)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := readConfig(path)
+		if err != nil {
+			return err
+		}
+		return d.apply(t.Context(), c)
+	}
+
+	// Reuse the same connection across permission changes.
+	if err := reload(initial); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", dir+"/a/docker.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+	check := func(want int) {
+		t.Helper()
+		if _, err := io.WriteString(conn, "GET /v1.54/images/test:local/json HTTP/1.1\r\nHost: docker\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if _, err := io.Copy(io.Discard, res.Body); err != nil || res.StatusCode != want {
+			t.Fatalf("got %d, want %d, read error %v", res.StatusCode, want, err)
+		}
+	}
+	check(403)
+	if err := reload(enabled); err != nil {
+		t.Fatal(err)
+	}
+	check(200)
+	b, err := net.Dial("unix", dir+"/b/docker.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := os.WriteFile(dir+"/blocked", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	good := d.active.Load()
+	for _, invalid := range []string{
+		"invalid: [",
+		strings.Replace(initial, "/engine", "/other", 1),
+		strings.Replace(initial, "/sockets", "/other", 1),
+		strings.Replace(initial, "a:", "blocked:", 1),
+		strings.Replace(enabled, "create: true", "grants: [{targets: [missing], allow: [logs]}]", 1),
+	} {
+		if reload(invalid) == nil || d.active.Load() != good {
+			t.Fatalf("failed to preserve config for %q", invalid)
+		}
+	}
+	check(200)
+	if err := reload(initial); err != nil {
+		t.Fatal(err)
+	}
+	check(403)
+	if _, err := os.Stat(dir+"/b/docker.sock"); !os.IsNotExist(err) {
+		t.Fatal("removed sandbox still listening")
+	}
+	if len(d.active.Load().Sandboxes["a"].Share) != 0 {
+		t.Fatal("removed share still active")
+	}
+}
 
 const policy = `
 engine: /engine
@@ -62,7 +153,7 @@ func TestRoles(t *testing.T) {
 		!slices.Equal(a.Grants["db"].Allow, []string{"logs"}) || !slices.Equal(b.Grants["api"].Allow, []string{"logs"}) {
 		t.Fatal(c.Sandboxes)
 	}
-	p := &proxy{"agent-b", b, engine}
+	p := &proxy{name: "agent-b", sandbox: b, engine: engine}
 	id, _, err := p.container(t.Context(), "api", "logs")
 	if err != nil || id != strings.Repeat("a", 64) || calls != 2 {
 		t.Fatal("name was not pinned at startup")

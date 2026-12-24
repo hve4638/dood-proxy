@@ -200,7 +200,7 @@ func (s *sandbox) addRole(r role) {
 	}
 }
 
-// Pin grants at startup. Managed names are checked on each request.
+// Pin grants on each configuration load. Managed names are checked on each request.
 func (c config) resolve(ctx context.Context, engine http.RoundTripper) error {
 	client := proxy{engine: engine}
 	ids := map[string]string{}

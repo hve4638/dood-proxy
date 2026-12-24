@@ -31,6 +31,14 @@ type proxy struct {
 	name string
 	sandbox
 	engine http.RoundTripper
+	active *policies
+}
+
+func (p *proxy) policy() sandbox {
+	if p.active != nil {
+		return p.active.Load().Sandboxes[p.name]
+	}
+	return p.sandbox
 }
 
 // Keep fields we don't change, including integer precision.
@@ -79,7 +87,9 @@ func (p *proxy) engineObject(ctx context.Context, method, endpoint string, body 
 func (p *proxy) prefix() string          { return "dood-" + p.name + "__" }
 func (p *proxy) logical(s string) string { return strings.TrimPrefix(s, p.prefix()) }
 
-func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// The value receiver keeps one permission snapshot for the entire request.
+func (p proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p.sandbox = p.policy()
 	r.URL.RawPath = ""
 	route := version.ReplaceAllString(r.URL.Path, "/")
 	reverse := httputil.ReverseProxy{
@@ -128,7 +138,7 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		}
 		r.Header.Set("Upgrade", "h2c")
 		if route == "/grpc" {
-			filterBuild(r, rp)
+			p.filterBuild(r, rp)
 		}
 		return nil
 	}
@@ -177,7 +187,10 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		rp.ModifyResponse = p.inspect("", "")
 		return edit(r, p.createVolume)
 	}
-	if p.image("inspect") && method == "GET" && route != "/images/json" && strings.HasPrefix(route, "/images/") && strings.HasSuffix(route, "/json") {
+	if method == "GET" && route != "/images/json" && strings.HasPrefix(route, "/images/") && strings.HasSuffix(route, "/json") {
+		if !p.image("inspect") {
+			return denied
+		}
 		return nil
 	}
 	parts := strings.Split(strings.TrimPrefix(route, "/"), "/")
