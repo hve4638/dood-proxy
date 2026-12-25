@@ -1,6 +1,12 @@
 engine: /var/run/docker.sock
 directory: /tmp/dood-demo/sockets
 
+# 아래 예시를 사용하려면 호스트에 파일과 디렉터리를 먼저 만든다.
+# services:
+#   internal-mcp-server:
+#     secrets: [/etc/dood/secrets/api_key:/run/secrets/api_key]
+#     volumes: [/srv/mcp/data:/app/data]
+
 roles:
   developer:
     create: true

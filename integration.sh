@@ -32,6 +32,8 @@ echo nested > "${tmp:?}/work/src/input"
 ln -s src "${tmp:?}/work/link"
 svc="${tag:?}-svc"
 managed="${tag:?}-mcp"
+mkdir "${tmp:?}/persistent"
+echo integration-token >"${tmp:?}/token"
 shared="${tag:?}-shared"
 engine network create "${shared:?}" >/dev/null
 service=$(engine run -d --name "${svc:?}" -v "${tmp:?}/work:/data:ro" dood-test:local sh -c 'echo ready; sleep 300')
@@ -40,6 +42,10 @@ parent=$(engine run -d -v "${tmp:?}/work:/work" dood-test:local sleep 300)
 cat > "${tmp:?}/policy.yaml" <<YAML
 engine: ${base:?}/engine.sock
 directory: ${tmp:?}/sockets
+services:
+  ${managed:?}:
+    secrets: ["${tmp:?}/token:/run/secrets/key"]
+    volumes: ["${tmp:?}/persistent:/data"]
 roles:
   developer:
     create: true
@@ -100,6 +106,10 @@ manager run --rm --name "${managed:?}" --network "${shared:?}" dood-test:local p
 mid=$(manager run -d --name "${managed:?}" dood-test:local sh -c 'echo ready; sleep 300')
 manager network connect "${shared:?}" "${managed:?}"
 manager exec "${managed:?}" ping -c 1 peer >/dev/null
+[[ $(manager exec "${managed:?}" cat /run/secrets/key) == integration-token ]]
+[[ $(manager inspect "${managed:?}") != *integration-token* ]]
+if manager exec "${managed:?}" sh -c 'echo changed > /run/secrets/key'; then exit 1; fi
+manager exec "${managed:?}" sh -c 'echo preserved > /data/value'
 deny manager network disconnect "${shared:?}" "${managed:?}"
 [[ $(engine inspect -f '{{.Name}}' "${mid:?}") == "/${managed:?}" ]]
 [[ $(manager ps --format '{{.Names}}') == "${managed:?}" ]]
@@ -113,7 +123,7 @@ deny manager rm -f "${mid:?}"
 engine run -d --name "${managed:?}" dood-test:local sleep 300 >/dev/null
 [[ $(manager exec "${managed:?}" echo replacement) == replacement ]]
 manager rm -f "${managed:?}" >/dev/null
-[[ $(manager run --rm --name "${managed:?}" dood-test:local echo recreated) == recreated ]]
+[[ $(manager run --rm --name "${managed:?}" dood-test:local cat /data/value) == preserved ]]
 engine rm -f "${mid:?}" >/dev/null
 
 # No registry is required. Use the test image in the same disposable engine.
@@ -130,7 +140,7 @@ deny manager buildx prune -af
 deny reader build -q -t "${managed:?}:forbidden" "${tmp:?}/app"
 cat >"${tmp:?}/app/compose.yaml" <<EOF
 services:
-  app:
+  ${managed:?}:
     build: .
     volumes: ["state:/state"]
     networks: [default, shared]
@@ -144,18 +154,21 @@ EOF
 project() { manager compose -p "${managed:?}" -f "${tmp:?}/app/compose.yaml" "$@"; }
 project build
 project up -d
-project exec -T app ping -c 1 peer >/dev/null
-project exec -T app sh -c 'cat /marker > /state/data'
-first=$(project ps -q app)
+project exec -T "${managed:?}" ping -c 1 peer >/dev/null
+project exec -T "${managed:?}" sh -c 'cat /marker > /state/data'
+[[ $(project exec -T "${managed:?}" cat /run/secrets/key) == integration-token ]]
+first=$(project ps -q "${managed:?}")
 project up -d -t 0
-[[ $(project ps -q app) == "${first:?}" ]]
+[[ $(project ps -q "${managed:?}") == "${first:?}" ]]
 echo second >"${tmp:?}/app/marker"
 project up -d --build -t 0
-[[ $(project ps -q app) != "${first:?}" ]]
-[[ $(project exec -T app cat /marker) == second && $(project exec -T app cat /state/data) == first ]]
-deny b stop "$(project ps -q app)"
+[[ $(project ps -q "${managed:?}") != "${first:?}" ]]
+[[ $(project exec -T "${managed:?}" cat /marker) == second && $(project exec -T "${managed:?}" cat /state/data) == first ]]
+[[ $(project exec -T "${managed:?}" cat /data/value) == preserved ]]
+deny b stop "$(project ps -q "${managed:?}")"
 deny b volume inspect "${managed:?}_state"
 project down -v -t 0
+[[ $(cat "${tmp:?}/persistent/value") == preserved && $(cat "${tmp:?}/token") == integration-token ]]
 engine network inspect "${shared:?}" >/dev/null
 [[ -z $(manager volume ls -q) && -z $(manager ps -aq) ]]
 b volume create data

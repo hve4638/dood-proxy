@@ -108,6 +108,43 @@ dood adds a sandbox prefix to the resource names unless a container has an exact
 The agent can manage project resources that this sandbox created.
 Use local named volumes without driver options.
 
+### Service secrets and persistent data
+
+Use the top-level `services` map to set host bind mounts for a managed container.
+The sandbox must have the service name in `manage`.
+The `create` permission alone does not grant access to these mounts.
+
+```yaml
+services:
+  akasha:
+    secrets:
+      - /etc/dood/secrets/api_key:/run/secrets/api_key
+    volumes:
+      - /nas/storage1/akasha/data:/app/data
+roles:
+  manager:
+    manage: [akasha]
+```
+
+Use two absolute paths per entry. Put the host path first and the container path second.
+Create the source paths before you load the configuration.
+Use regular files for `secrets` and directories for `volumes`.
+Keep secret files outside writable volumes, shared workspaces, and build contexts.
+Keep all mount destinations separate. dood rejects equal or nested destinations that conflict with service mounts.
+
+Run `docker run --name akasha IMAGE` without these mount options.
+For Compose, use `akasha` for both the project name and the service key.
+Other services in the project do not receive the mounts.
+
+Docker mounts each secret file as read-only. The application must read the file.
+The agent can see mount paths in `docker inspect` and can read files with `docker exec`.
+Docker mounts each data directory with write access.
+Removing a container does not remove this directory. The application can still delete files in it.
+
+After a mount change, reload dood and recreate the container.
+A reload cannot change the mounts of an existing container.
+Recreate the container if you replace a secret file with a new file.
+
 ### External networks
 
 Use `roles.<name>.networks` to permit connections to existing host networks.

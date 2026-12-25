@@ -27,7 +27,8 @@ type role struct {
 type config struct {
 	Engine    string
 	Directory string
-	Roles     map[string]role `json:"-"`
+	Roles     map[string]role    `json:"-"`
+	Services  map[string]service `json:"-"`
 	Sandboxes map[string]sandbox
 }
 
@@ -40,6 +41,7 @@ type sandbox struct {
 	Manage      []string         `yaml:"-" json:"-"`
 	Networks    []string         `yaml:"-" json:"-"`
 	Grants      map[string]grant `yaml:"-"`
+	services    map[string]serviceMounts
 }
 
 type grant struct {
@@ -71,6 +73,15 @@ func (c *config) load(r io.Reader, legacy bool) error {
 	}
 	if decode(new(any)) != io.EOF {
 		return fmt.Errorf("expected one configuration document")
+	}
+	for name, svc := range c.Services {
+		if len(name) < 2 || !resource.MatchString(name) || fullID.MatchString(name) {
+			return fmt.Errorf("invalid service name %q", name)
+		}
+		if err := svc.prepare(); err != nil {
+			return fmt.Errorf("service %q: %w", name, err)
+		}
+		c.Services[name] = svc
 	}
 	for name, s := range c.Sandboxes {
 		s.Create = legacy
@@ -219,6 +230,10 @@ func (c config) resolve(ctx context.Context, engine http.RoundTripper) error {
 		s.Grants = map[string]grant{}
 		for _, roleName := range s.Roles {
 			s.addRole(c.Roles[roleName])
+		}
+		s.services = map[string]serviceMounts{}
+		for _, target := range s.Manage {
+			s.services[target] = c.Services[target].mounts
 		}
 		aliases := map[string]string{}
 		for target, g := range s.Grants {

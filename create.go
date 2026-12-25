@@ -145,11 +145,11 @@ func (p *proxy) create(r *http.Request) error {
 			q.Set("name", p.prefix()+name)
 		}
 		r.URL.RawQuery = q.Encode()
-		return p.containerOptions(r.Context(), o)
+		return p.containerOptions(r.Context(), o, p.serviceMounts(name, labels))
 	})
 }
 
-func (p *proxy) containerOptions(ctx context.Context, o object) error {
+func (p *proxy) containerOptions(ctx context.Context, o object, service serviceMounts) error {
 	if err := exactKeys(o, "Labels", "HostConfig", "Volumes", "NetworkingConfig"); err != nil {
 		return err
 	}
@@ -158,10 +158,14 @@ func (p *proxy) containerOptions(ctx context.Context, o object) error {
 	}
 	p.label(o)
 	h := field(o, "HostConfig")
+	if h == nil && len(service) > 0 {
+		h = object{}
+		o["HostConfig"] = h
+	}
 	if err := hostOptions(h); err != nil {
 		return err
 	}
-	if err := p.mounts(ctx, h); err != nil {
+	if err := p.mounts(ctx, h, service); err != nil {
 		return err
 	}
 	if len(field(o, "Volumes")) > 0 {
@@ -261,7 +265,7 @@ func (p *proxy) volume(ctx context.Context, name, action string) (object, error)
 	return o, nil
 }
 
-func (p *proxy) mounts(ctx context.Context, h object) error {
+func (p *proxy) mounts(ctx context.Context, h object, service serviceMounts) error {
 	var parent object
 	source := func(src string, ro bool, volume bool) (string, error) {
 		if volume {
@@ -282,10 +286,18 @@ func (p *proxy) mounts(ctx context.Context, h object) error {
 	}
 	binds, _ := h["Binds"].([]any)
 	mounts, _ := h["Mounts"].([]any)
+	for dst := range field(h, "Tmpfs") {
+		if err := service.checkTarget(dst); err != nil {
+			return err
+		}
+	}
 	for i, raw := range binds {
 		parts := strings.Split(fmt.Sprint(raw), ":")
 		if len(parts) < 2 || len(parts) > 3 || (len(parts) == 3 && parts[2] != "ro" && parts[2] != "rw") {
 			return fmt.Errorf("expected source:target[:ro|rw]")
+		}
+		if err := service.checkTarget(parts[1]); err != nil {
+			return err
 		}
 		var err error
 		parts[0], err = source(parts[0], len(parts) == 3 && parts[2] == "ro", !filepath.IsAbs(parts[0]))
@@ -296,7 +308,10 @@ func (p *proxy) mounts(ctx context.Context, h object) error {
 	}
 	for _, raw := range mounts {
 		m, _ := raw.(object)
-		if err := exactKeys(m, "Type", "Source", "ReadOnly", "BindOptions", "VolumeOptions"); err != nil {
+		if err := exactKeys(m, "Type", "Source", "Target", "ReadOnly", "BindOptions", "VolumeOptions"); err != nil {
+			return err
+		}
+		if err := service.checkTarget(str(m, "Target")); err != nil {
 			return err
 		}
 		options := field(m, "BindOptions")
@@ -315,6 +330,15 @@ func (p *proxy) mounts(ctx context.Context, h object) error {
 		if err != nil {
 			return err
 		}
+	}
+	for dst, m := range service {
+		if err := m.check(); err != nil {
+			return err
+		}
+		mounts = append(mounts, object{"Type": "bind", "Source": m.source, "Target": dst, "ReadOnly": m.secret})
+	}
+	if len(service) > 0 {
+		h["Mounts"] = mounts
 	}
 	return nil
 }
@@ -373,9 +397,21 @@ func (p *proxy) translate(parent object, src string, ro bool) (string, error) {
 // The filesystem can change between create and start, or while stopped.
 func (p *proxy) recheckMounts(ctx context.Context, child object) error {
 	var parent object
+	service := p.serviceMounts(strings.TrimPrefix(str(child, "Name"), "/"), field(field(child, "Config"), "Labels"))
+	matched := 0
 	mounts, _ := child["Mounts"].([]any)
 	for _, v := range mounts {
 		m, _ := v.(object)
+		if want, ok := service[str(m, "Destination")]; ok {
+			if str(m, "Type") != "bind" || str(m, "Source") != want.source || m["RW"] != !want.secret {
+				return fmt.Errorf("service mounts changed, recreate the container")
+			}
+			if err := want.check(); err != nil {
+				return err
+			}
+			matched++
+			continue
+		}
 		if str(m, "Type") != "bind" {
 			continue
 		}
@@ -408,6 +444,9 @@ func (p *proxy) recheckMounts(ctx context.Context, child object) error {
 		if resolved != src {
 			return denied
 		}
+	}
+	if matched != len(service) {
+		return fmt.Errorf("service mounts changed, recreate the container")
 	}
 	return nil
 }

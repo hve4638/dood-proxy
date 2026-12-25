@@ -102,7 +102,7 @@ func TestMounts(t *testing.T) {
 	request(t, p, "POST", "/containers/create", `{"HostConfig":{"Mounts":[{"Type":"volume","Source":"named"}]}}`, 403)
 	inspects = 0
 	h := object{"Binds": []any{"/work/src/a/b:/app"}, "Mounts": []any{object{"Source": "/ro/file", "Type": "bind", "ReadOnly": true}}}
-	if err := p.mounts(t.Context(), h); err != nil {
+	if err := p.mounts(t.Context(), h, nil); err != nil {
 		t.Fatal(err)
 	}
 	if inspects != 1 {
