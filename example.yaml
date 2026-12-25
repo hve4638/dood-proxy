@@ -8,6 +8,7 @@ roles:
   # 지정한 컨테이너와 같은 이름의 Compose 프로젝트. pull과 build도 허용한다.
   mcp-manager:
     manage: [internal-mcp-server]
+    # networks: [shared-bridge]  # 호스트에 이미 있는 Docker 네트워크 이름
 
   # 컨테이너 생성 없이 이미지만 준비한다.
   builder:

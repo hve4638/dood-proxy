@@ -32,7 +32,10 @@ echo nested > "${tmp:?}/work/src/input"
 ln -s src "${tmp:?}/work/link"
 svc="${tag:?}-svc"
 managed="${tag:?}-mcp"
+shared="${tag:?}-shared"
+engine network create "${shared:?}" >/dev/null
 service=$(engine run -d --name "${svc:?}" -v "${tmp:?}/work:/data:ro" dood-test:local sh -c 'echo ready; sleep 300')
+engine network connect --alias peer "${shared:?}" "${service:?}"
 parent=$(engine run -d -v "${tmp:?}/work:/work" dood-test:local sleep 300)
 cat > "${tmp:?}/policy.yaml" <<YAML
 engine: ${base:?}/engine.sock
@@ -42,6 +45,7 @@ roles:
     create: true
   manager:
     manage: [${managed:?}]
+    networks: [${shared:?}]
   viewer:
     grants:
       - targets: [${svc:?}]
@@ -88,7 +92,15 @@ deny manager volume create "${tag:?}-unwanted"
 deny manager network create --label com.docker.compose.project=other "${tag:?}-other"
 deny manager create --name other --label com.docker.compose.project=other dood-test:local echo unexpected
 deny manager stop "${service:?}"
+deny b run --rm --network "${shared:?}" dood-test:local echo unexpected
+deny manager network rm "${shared:?}"
+deny manager network connect "${shared:?}" "${service:?}"
+[[ $(manager network inspect -f '{{len .Containers}}' "${shared:?}") == 0 ]]
+manager run --rm --name "${managed:?}" --network "${shared:?}" dood-test:local ping -c 1 peer >/dev/null
 mid=$(manager run -d --name "${managed:?}" dood-test:local sh -c 'echo ready; sleep 300')
+manager network connect "${shared:?}" "${managed:?}"
+manager exec "${managed:?}" ping -c 1 peer >/dev/null
+deny manager network disconnect "${shared:?}" "${managed:?}"
 [[ $(engine inspect -f '{{.Name}}' "${mid:?}") == "/${managed:?}" ]]
 [[ $(manager ps --format '{{.Names}}') == "${managed:?}" ]]
 [[ $(manager logs "${managed:?}") == ready && $(manager exec "${managed:?}" echo ok) == ok ]]
@@ -116,17 +128,23 @@ echo first >"${tmp:?}/app/marker"
 manager build -q -t "${managed:?}:test" "${tmp:?}/app"
 deny manager buildx prune -af
 deny reader build -q -t "${managed:?}:forbidden" "${tmp:?}/app"
-cat >"${tmp:?}/app/compose.yaml" <<'EOF'
+cat >"${tmp:?}/app/compose.yaml" <<EOF
 services:
   app:
     build: .
     volumes: ["state:/state"]
+    networks: [default, shared]
+networks:
+  shared:
+    external: true
+    name: ${shared:?}
 volumes:
   state:
 EOF
 project() { manager compose -p "${managed:?}" -f "${tmp:?}/app/compose.yaml" "$@"; }
 project build
 project up -d
+project exec -T app ping -c 1 peer >/dev/null
 project exec -T app sh -c 'cat /marker > /state/data'
 first=$(project ps -q app)
 project up -d -t 0
@@ -138,6 +156,7 @@ project up -d --build -t 0
 deny b stop "$(project ps -q app)"
 deny b volume inspect "${managed:?}_state"
 project down -v -t 0
+engine network inspect "${shared:?}" >/dev/null
 [[ -z $(manager volume ls -q) && -z $(manager ps -aq) ]]
 b volume create data
 a run --rm -v data:/data dood-test:local sh -c 'echo private > /data/test'
@@ -221,4 +240,5 @@ for i in {1..50}; do
 done
 [[ $(reader logs "${svc:?}") == replacement && $(stat -c %i "${socket:?}") == "${inode:?}" ]]
 engine rm -f "${bid:?}" "${parent:?}" "${service:?}" "${replacement:?}" >/dev/null
+engine network rm "${shared:?}" >/dev/null
 echo "PASS host ${root:?}"

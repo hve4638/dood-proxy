@@ -153,6 +153,26 @@ docker compose -p internal-mcp-server up -d --build
 docker compose -p internal-mcp-server down
 ```
 
+### 호스트의 기존 네트워크에 연결
+
+호스트에서 `docker network ls`로 실제 이름을 확인한다. 에이전트가 쓰는 역할에 `networks`를 추가한 뒤 `dood reload`를 실행한다.
+
+```yaml
+roles:
+  mcp-manager:
+    manage: [internal-mcp-server, akasha]
+    networks: [shared-bridge]
+```
+
+새 컨테이너는 `docker run --name akasha --network shared-bridge IMAGE`로 연결한다.
+이 샌드박스에서 이미 만든 `akasha`는 `docker network connect shared-bridge akasha`로 연결할 수 있다.
+Compose에서는 해당 네트워크에 `external: true`와 `name: shared-bridge`를 지정한다.
+
+연결한 컨테이너는 같은 네트워크의 다른 서비스와 통신할 수 있다.
+네트워크 삭제와 연결 해제는 차단한다. 설정에서 이름을 빼도 이미 연결된 컨테이너는 그대로 남는다.
+
+### 권한 요약
+
 - 권한은 소켓별로 합산한다. `parent`는 공유 경로 조회에만 쓴다.
 - `create: true`는 샌드박스 안에서 이름 제한 없이 컨테이너, 네트워크, 볼륨을 관리한다.
 - `create: true`와 `manage` 모두 이미지 조회, 다운로드, Dockerfile 빌드를 포함한다.

@@ -91,7 +91,7 @@ func TestReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(403)
-	if _, err := os.Stat(dir+"/b/docker.sock"); !os.IsNotExist(err) {
+	if _, err := os.Stat(dir + "/b/docker.sock"); !os.IsNotExist(err) {
 		t.Fatal("removed sandbox still listening")
 	}
 	if len(d.active.Load().Sandboxes["a"].Share) != 0 {
@@ -173,6 +173,10 @@ func TestRejectBadPolicies(t *testing.T) {
 		{"create: true", "permissions: [image.pul]"},
 		{"create: true", "permissions: [volume.prune]"},
 		{"create: true", "manage: ['*']"},
+		{"create: true", "networks: ['*']"},
+		{"create: true", "networks: [host]"},
+		{"create: true", "networks: [bad/name]"},
+		{"create: true", "networks: [" + strings.Repeat("a", 64) + "]"},
 		{"create: true", "manage: [" + strings.Repeat("a", 64) + "]"},
 		{"[dev, logs, dev]", "[absent]"},
 		{"[logs, exec, restart]", "[delete]"},
@@ -240,9 +244,11 @@ directory: /sockets
 roles:
   manager:
     manage: [internal-mcp-server]
+  shared:
+    networks: [shared-bridge]
 sandboxes:
   omc:
-    roles: [manager]
+    roles: [manager, shared]
 `
 	var c config
 	if err := c.load(strings.NewReader(cfg), false); err != nil {
@@ -253,7 +259,7 @@ sandboxes:
 		t.Fatal(err)
 	}
 	s := c.Sandboxes["omc"]
-	if s.Create || !slices.Equal(s.Manage, []string{"internal-mcp-server"}) {
+	if s.Create || !slices.Equal(s.Manage, []string{"internal-mcp-server"}) || !slices.Equal(s.Networks, []string{"shared-bridge"}) {
 		t.Fatal(s)
 	}
 	conflict := strings.Replace(cfg, "manage: [internal-mcp-server]", "manage: [api]\n    grants: [{targets: [api], allow: [logs]}]", 1)

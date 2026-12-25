@@ -17,6 +17,7 @@ type role struct {
 	Permissions []string
 	Create      bool
 	Manage      []string
+	Networks    []string
 	Grants      []struct {
 		Targets []string
 		Allow   []string
@@ -37,6 +38,7 @@ type sandbox struct {
 	Roles       []string         `json:"-"`
 	Create      bool             `yaml:"-" json:"-"`
 	Manage      []string         `yaml:"-" json:"-"`
+	Networks    []string         `yaml:"-" json:"-"`
 	Grants      map[string]grant `yaml:"-"`
 }
 
@@ -137,6 +139,11 @@ func (c config) validate() error {
 				return fmt.Errorf("role %q: manage requires an exact container name, got %q", name, target)
 			}
 		}
+		for _, network := range role.Networks {
+			if !resource.MatchString(network) || fullID.MatchString(network) || slices.Contains([]string{"host", "none", "default", "bridge"}, network) {
+				return fmt.Errorf("role %q: networks requires an exact user-defined network name, got %q", name, network)
+			}
+		}
 		for _, g := range role.Grants {
 			if len(g.Targets) == 0 {
 				return fmt.Errorf("role %q: no targets", name)
@@ -187,6 +194,7 @@ func (s *sandbox) addRole(r role) {
 	s.Create = s.Create || r.Create
 	s.Permissions = append(s.Permissions, r.Permissions...)
 	s.Manage = append(s.Manage, r.Manage...)
+	s.Networks = append(s.Networks, r.Networks...)
 	for _, rule := range r.Grants {
 		for _, target := range rule.Targets {
 			g := s.Grants[target]

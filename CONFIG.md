@@ -108,6 +108,30 @@ dood adds a sandbox prefix to the resource names unless a container has an exact
 The agent can manage project resources that this sandbox created.
 Use local named volumes without driver options.
 
+### External networks
+
+Use `roles.<name>.networks` to permit connections to existing host networks.
+The default value is `[]`.
+Use exact network names from `docker network ls` on the host.
+Do not specify network IDs, built-in networks, or networks owned by a dood sandbox.
+
+```yaml
+roles:
+  mcp-manager:
+    manage: [internal-mcp-server, akasha]
+    networks: [shared-bridge]
+```
+
+The role must also permit the container operation.
+Use `docker run --name akasha --network shared-bridge IMAGE` to create a container.
+Use `docker network connect shared-bridge akasha` if this sandbox already created the managed container.
+For Compose, set `external: true` and `name: shared-bridge` on the network.
+
+Connected containers can communicate with other services on the network.
+Network queries show only the name, ID, driver, and scope of an external network.
+dood blocks network removal and disconnection.
+Removing a name from the role does not disconnect existing containers.
+
 ### Individual permissions
 
 The default value of `roles.<name>.permissions` is `[]`.

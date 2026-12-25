@@ -101,6 +101,9 @@ func (p *proxy) createNetwork(o object) error {
 		return err
 	}
 	name := str(o, "Name")
+	if slices.Contains(p.Networks, name) {
+		return fmt.Errorf("network %q is external", name)
+	}
 	driver := str(o, "Driver")
 	if !resource.MatchString(name) || (driver != "" && driver != "bridge") || o["ConfigFrom"] != nil {
 		return fmt.Errorf("only ordinary bridge networks supported")
@@ -202,6 +205,10 @@ func (p *proxy) networkName(ctx context.Context, ref string) (string, error) {
 		return "", fmt.Errorf("host networking disabled")
 	}
 	o, err := p.network(ctx, ref, "network.inspect")
+	// Docker run treats a 404 from container creation as a missing image.
+	if err == missing {
+		return "", fmt.Errorf("network %q not found or not allowed in this sandbox", ref)
+	}
 	if err != nil {
 		return "", err
 	}

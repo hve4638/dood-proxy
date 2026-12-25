@@ -170,7 +170,10 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 		// Let Docker filter before applying limits such as docker ps -l.
 		q := r.URL.Query()
 		filters := map[string][]string{}
-		if raw := q.Get("filters"); raw == "" || json.Unmarshal([]byte(raw), &filters) == nil && filters != nil {
+		// Compose looks up external networks by name. They have no owner label.
+		onlyOwned := kind != "network" || len(p.Networks) == 0
+		raw := q.Get("filters")
+		if onlyOwned && (raw == "" || json.Unmarshal([]byte(raw), &filters) == nil && filters != nil) {
 			filters["label"] = append(filters["label"], owner+"="+p.name)
 			data, _ := json.Marshal(filters)
 			q.Set("filters", string(data))
@@ -213,6 +216,24 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 	}
 	switch kind {
 	case "networks", "volumes":
+		if kind == "networks" && method == "POST" && op == "connect" {
+			net, err := p.network(r.Context(), ref, "network.connect")
+			if err != nil {
+				return err
+			}
+			setID(str(net, "Id"))
+			return edit(r, func(o object) error {
+				if err := keep(o, "Container", "EndpointConfig"); err != nil {
+					return err
+				}
+				if err := keep(field(o, "EndpointConfig"), "Aliases"); err != nil {
+					return err
+				}
+				id, _, err := p.container(r.Context(), str(o, "Container"), "connect")
+				o["Container"] = id
+				return err
+			})
+		}
 		if op != "" || (method != "GET" && method != "DELETE") {
 			return denied
 		}
@@ -232,6 +253,16 @@ func (p *proxy) route(r *http.Request, route string, rp *httputil.ReverseProxy) 
 				return err
 			}
 			setID(str(net, "Id"))
+			if p.external(net) {
+				rp.ModifyResponse = func(res *http.Response) error {
+					if res.StatusCode != http.StatusOK {
+						return nil
+					}
+					defer res.Body.Close()
+					return replace(res, networkSummary(net))
+				}
+				return nil
+			}
 		}
 		if method == "GET" {
 			rp.ModifyResponse = p.inspect("", "")
@@ -377,13 +408,33 @@ func (p *proxy) container(ctx context.Context, ref, op string) (id, grantAlias s
 	return id, "", nil
 }
 
+func (p *proxy) external(net object) bool {
+	return slices.Contains(p.Networks, str(net, "Name")) && str(field(net, "Labels"), owner) == ""
+}
+
+// Do not expose peers, labels, or driver options on a shared network.
+func networkSummary(net object) object {
+	return object{"Name": net["Name"], "Id": net["Id"], "Driver": net["Driver"], "Scope": net["Scope"]}
+}
+
 func (p *proxy) network(ctx context.Context, ref, action string) (object, error) {
-	if !p.allows(action) && len(p.Manage) == 0 {
+	sharedName := slices.Contains(p.Networks, ref)
+	byID := len(p.Networks) > 0 && fullID.MatchString(ref)
+	if !sharedName && !byID && !p.allows(action) && len(p.Manage) == 0 {
 		return nil, denied
 	}
 	o, err := p.lookup(ctx, "networks", ref, "")
 	if err != nil {
 		return nil, err
+	}
+	if p.external(o) && (str(o, "Name") == ref || str(o, "Id") == ref) {
+		if action == "network.inspect" || action == "network.connect" {
+			return o, nil
+		}
+		return nil, denied
+	}
+	if sharedName || action == "network.connect" {
+		return nil, denied
 	}
 	labels := field(o, "Labels")
 	if str(labels, owner) != p.name || !p.allows(action) && !p.inProject(labels) {
@@ -397,10 +448,14 @@ func (p *proxy) lookup(ctx context.Context, kind, ref, suffix string) (object, e
 		return nil, badRequest
 	}
 	get := func(name string) (object, error) { return p.get(ctx, "/"+kind+"/"+name+suffix) }
-	o, err := get(p.prefix() + ref)
+	name := p.prefix() + ref
+	if kind == "networks" && (slices.Contains(p.Networks, ref) || fullID.MatchString(ref)) {
+		name = ref
+	}
+	o, err := get(name)
 	// Docker also assigns unprefixed random names for unnamed containers.
 	// Both lookups require the same owner label check by the caller.
-	if errors.Is(err, missing) {
+	if name != ref && errors.Is(err, missing) {
 		o, err = get(ref)
 	}
 	if err == nil && !fullID.MatchString(str(o, "Id")) {
@@ -458,6 +513,10 @@ func (p *proxy) list(res *http.Response, kind string) error {
 	}
 	out := []object{}
 	for _, o := range items {
+		if kind == "network" && p.external(o) {
+			out = append(out, networkSummary(o))
+			continue
+		}
 		if str(field(o, "Labels"), owner) != p.name {
 			continue
 		}

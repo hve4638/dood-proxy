@@ -373,3 +373,59 @@ func TestProjectResources(t *testing.T) {
 		t.Fatal(body)
 	}
 }
+
+func TestSharedNetwork(t *testing.T) {
+	netID, childID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	net := object{"Id": netID, "Name": "shared-bridge", "Labels": object{"secret": "hidden"},
+		"Containers": object{"private": object{"Name": "other-service"}}}
+	p := &proxy{name: "omc", sandbox: sandbox{Networks: []string{"shared-bridge"}, Manage: []string{"akasha"}}}
+	p.engine = fakeEngine(func(r *http.Request) *http.Response {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /networks/shared-bridge", "GET /networks/" + netID, "GET /v1.54/networks/" + netID:
+			return reply(200, net)
+		case "GET /v1.54/networks":
+			return reply(200, []object{net, {"Name": "unrelated"}})
+		case "GET /containers/akasha/json":
+			return reply(200, object{"Id": childID, "Name": "/akasha", "Config": object{"Labels": object{owner: "omc"}}})
+		case "POST /v1.54/networks/" + netID + "/connect":
+			var o object
+			if err := decode(r.Body, &o); err != nil || str(o, "Container") != childID {
+				t.Fatal(o, err)
+			}
+			return reply(200, object{})
+		case "POST /v1.54/containers/create":
+			var o object
+			if err := decode(r.Body, &o); err != nil || str(field(o, "HostConfig"), "NetworkMode") != "shared-bridge" {
+				t.Fatal(o, err)
+			}
+			return reply(201, object{"Id": childID})
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL)
+			return nil
+		}
+	})
+	const path = "/networks/shared-bridge"
+	const spec = `{"HostConfig":{"NetworkMode":"shared-bridge"}}`
+	for _, url := range []string{"/networks", path, "/networks/" + netID} {
+		got := request(t, p, "GET", url, "", 200)
+		if !strings.Contains(got, netID) || strings.Contains(got, "unrelated") || strings.Contains(got, "Containers") || strings.Contains(got, "secret") {
+			t.Fatal(got)
+		}
+	}
+	request(t, p, "POST", "/containers/create?name=akasha", spec, 201)
+	request(t, p, "POST", "/containers/create?name=other", spec, 403)
+	request(t, p, "POST", path+"/connect", `{"Container":"akasha"}`, 200)
+	request(t, p, "POST", path+"/connect", `{"Container":"akasha","EndpointConfig":{"Links":["peer"]}}`, 403)
+	request(t, p, "POST", path+"/disconnect", `{"Container":"akasha"}`, 403)
+	p.Manage = nil
+	request(t, p, "POST", "/containers/create?name=akasha", spec, 403)
+	request(t, p, "POST", path+"/connect", `{"Container":"akasha"}`, 403)
+	p.Create = true
+	request(t, p, "DELETE", path, "", 403)
+	request(t, p, "DELETE", "/networks/"+netID, "", 403)
+	request(t, p, "POST", "/networks/create", `{"Name":"shared-bridge"}`, 403)
+	net["Name"] = "different"
+	request(t, p, "POST", "/containers/create", spec, 403)
+	net["Name"], net["Labels"] = "shared-bridge", object{owner: "another"}
+	request(t, p, "POST", "/containers/create", spec, 403)
+}
