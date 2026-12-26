@@ -229,6 +229,39 @@ func TestManagedName(t *testing.T) {
 	request(t, p, "POST", "/containers/create?name=mcp", "{}", 201)
 }
 
+func TestRestartPolicy(t *testing.T) {
+	const create = "/containers/create?name="
+	const policy = `"HostConfig":{"RestartPolicy":{"Name":"on-failure","MaximumRetryCount":3}}`
+	const body = `{` + policy + `}`
+	p := &proxy{name: "a", sandbox: sandbox{Manage: []string{"api"}}}
+	p.engine = fakeEngine(func(r *http.Request) *http.Response {
+		var o object
+		if err := decode(r.Body, &o); err != nil {
+			t.Fatal(err)
+		}
+		rp := field(field(o, "HostConfig"), "RestartPolicy")
+		if rp["Name"] != "on-failure" || rp["MaximumRetryCount"] != json.Number("3") {
+			t.Fatal(rp)
+		}
+		return reply(201, object{})
+	})
+	request(t, p, "POST", create+"api", body, 201)
+	request(t, p, "POST", create+"api-db-1", `{"Labels":{"com.docker.compose.project":"api"},`+policy+`}`, 201)
+	p.Create = true
+	request(t, p, "POST", create+"other", body, 403)
+	request(t, p, "POST", create+"api", `{"Labels":{"com.docker.compose.project":"other"},`+policy+`}`, 403)
+	p.Grants = map[string]grant{"svc": {strings.Repeat("a", 64), []string{"restart"}}}
+	p.Permissions = []string{"container.restart"}
+	request(t, p, "POST", create+"other", body, 403)
+	p.Permissions = []string{"container.restart-policy"}
+	request(t, p, "POST", create+"other", body, 201)
+	request(t, p, "POST", "/containers/svc/update", `{"RestartPolicy":{"Name":"always"}}`, 403)
+	p.Create = false
+	request(t, p, "POST", create+"other", body, 403)
+	p.Permissions = append(p.Permissions, "container.create")
+	request(t, p, "POST", create+"other", body, 201)
+}
+
 func TestGrantInspect(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	p := &proxy{name: "a", sandbox: sandbox{Grants: map[string]grant{"svc": {id, []string{"logs"}}}}}

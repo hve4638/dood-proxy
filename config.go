@@ -95,19 +95,21 @@ func (c *config) load(r io.Reader, legacy bool) error {
 
 var serviceActions = []string{"exec", "logs", "start", "stop", "restart"}
 
+const restartPolicy = "container.restart-policy"
+
 var permissions = []string{
 	"image.inspect", "image.pull", "image.build",
 	"network.create", "network.inspect", "network.list", "network.remove",
 	"volume.create", "volume.inspect", "volume.list", "volume.mount", "volume.remove",
 	"container.create", "container.inspect", "container.list", "container.remove",
-	"container.start", "container.stop", "container.restart", "container.kill", "container.rename",
+	"container.start", "container.stop", "container.restart", restartPolicy, "container.kill", "container.rename",
 	"container.logs", "container.exec", "container.attach", "container.wait", "container.resize",
 }
 
 // These permissions cover sandbox-owned resources. Host containers require
 // a separate exact-name match or a pinned grant.
 func (s *sandbox) allows(action string) bool {
-	return s.Create || slices.Contains(s.Permissions, action)
+	return (s.Create && action != restartPolicy) || slices.Contains(s.Permissions, action)
 }
 
 func (s *sandbox) image(action string) bool {

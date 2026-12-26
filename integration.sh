@@ -49,6 +49,8 @@ services:
 roles:
   developer:
     create: true
+  persistent:
+    permissions: [container.restart-policy]
   manager:
     manage: [${managed:?}]
     networks: [${shared:?}]
@@ -68,7 +70,7 @@ sandboxes:
   ${tag:?}-b:
     parent: "${parent:?}"
     share: [/work]
-    roles: [developer]
+    roles: [developer, persistent]
   ${tag:?}-reader:
     roles: [viewer]
   ${tag:?}-manager:
@@ -103,7 +105,8 @@ deny manager network rm "${shared:?}"
 deny manager network connect "${shared:?}" "${service:?}"
 [[ $(manager network inspect -f '{{len .Containers}}' "${shared:?}") == 0 ]]
 manager run --rm --name "${managed:?}" --network "${shared:?}" dood-test:local ping -c 1 peer >/dev/null
-mid=$(manager run -d --name "${managed:?}" dood-test:local sh -c 'echo ready; sleep 300')
+mid=$(manager run -d --restart unless-stopped --name "${managed:?}" dood-test:local sh -c 'echo ready; sleep 300')
+[[ $(engine inspect -f '{{.HostConfig.RestartPolicy.Name}}' "${mid:?}") == unless-stopped ]]
 manager network connect "${shared:?}" "${managed:?}"
 manager exec "${managed:?}" ping -c 1 peer >/dev/null
 [[ $(manager exec "${managed:?}" cat /run/secrets/key) == integration-token ]]
@@ -142,6 +145,7 @@ cat >"${tmp:?}/app/compose.yaml" <<EOF
 services:
   ${managed:?}:
     build: .
+    restart: unless-stopped
     volumes: ["state:/state"]
     networks: [default, shared]
 networks:
@@ -158,6 +162,7 @@ project exec -T "${managed:?}" ping -c 1 peer >/dev/null
 project exec -T "${managed:?}" sh -c 'cat /marker > /state/data'
 [[ $(project exec -T "${managed:?}" cat /run/secrets/key) == integration-token ]]
 first=$(project ps -q "${managed:?}")
+[[ $(engine inspect -f '{{.HostConfig.RestartPolicy.Name}}' "${first:?}") == unless-stopped ]]
 project up -d -t 0
 [[ $(project ps -q "${managed:?}") == "${first:?}" ]]
 echo second >"${tmp:?}/app/marker"
@@ -177,8 +182,17 @@ b run --rm --mount type=volume,src=data,dst=/data dood-test:local sh -c 'test ! 
 a volume rm data
 b volume rm data
 
+deny a create --restart always dood-test:local sleep 300
 aid=$(a run -d --name db dood-test:local sleep 300)
-bid=$(b run -d --name db dood-test:local sleep 300)
+bid=$(b run -d --restart on-failure:3 --name db dood-test:local sh -c '
+  if [ ! -f /started ]; then echo first > /started; exit 1; fi
+  sleep 300')
+[[ $(engine inspect -f '{{.HostConfig.RestartPolicy.MaximumRetryCount}}' "${bid:?}") == 3 ]]
+for i in {1..50}; do
+  if [[ $(engine inspect -f '{{.RestartCount}} {{.State.Status}}' "${bid:?}") == "1 running" ]]; then break; fi
+  sleep .1
+done
+[[ $(engine inspect -f '{{.RestartCount}} {{.State.Status}}' "${bid:?}") == "1 running" ]]
 [[ ${aid:?} != "${bid:?}" && $(a ps --format '{{.Names}}') == db ]]
 [[ $(a ps -lq --no-trunc) == "${aid:?}" ]]
 deny a stop "${bid:?}"

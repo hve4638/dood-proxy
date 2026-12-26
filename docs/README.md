@@ -17,7 +17,7 @@ directory: /nas/storage1/.volume/ai-control/dood
 
 roles:
   mcp-manager:
-    manage: [akasha, internal-mcp-server]  # 컨테이너명 또는 Compose 프로젝트명. 삭제·pull·build 포함
+    manage: [akasha, internal-mcp-server]  # 컨테이너명 또는 Compose 프로젝트명. 삭제·pull·build·자동 재시작 허용
     networks: [shared-bridge]              # 기존 네트워크에 연결만 허용
 
   operator:
@@ -25,10 +25,11 @@ roles:
       - targets: [postgres, redis]
         allow: [logs]
       - targets: [api]
-        allow: [logs, exec, start, stop, restart]
+        allow: [logs, exec, start, stop, restart]  # 수동 재시작
 
   developer:
     create: true                           # 자체 컨테이너·네트워크·볼륨 관리, pull·build
+    # permissions: [container.restart-policy]  # 개발 컨테이너도 자동 재시작 허용
   builder:
     permissions: [image.inspect, image.pull, image.build]
 
@@ -58,8 +59,9 @@ environment:
 ## 에이전트에서 배포
 
 ```sh
-docker run -d --name akasha --network shared-bridge -v /playground/src:/src:ro akasha:latest
+docker run -d --name akasha --restart unless-stopped --network shared-bridge -v /playground/src:/src:ro akasha:latest
 # 또는 Compose. 자동 마운트는 프로젝트명과 서비스 키가 모두 akasha일 때 적용
+# compose.yaml → services.akasha.restart: unless-stopped
 docker compose -p akasha up -d --build
 ```
 

@@ -57,7 +57,7 @@ func keep(o object, allowed ...string) error {
 	return nil
 }
 
-func hostOptions(h object) error {
+func hostOptions(h object, allowRestart bool) error {
 	// Empty arrays explicitly disable Docker's defaults. Only null or absent is OK.
 	if h["MaskedPaths"] != nil || h["ReadonlyPaths"] != nil {
 		return fmt.Errorf("system path overrides disabled")
@@ -78,17 +78,22 @@ func hostOptions(h object) error {
 			return fmt.Errorf("custom logging disabled")
 		}
 	}
-	if restart := field(h, "RestartPolicy"); restart != nil {
+	if !allowRestart && h["RestartPolicy"] != nil {
+		restart := field(h, "RestartPolicy")
+		if restart == nil {
+			return badRequest
+		}
 		if str(restart, "Name") == "no" {
 			delete(restart, "Name")
 		}
 		if err := keep(restart); err != nil {
-			return fmt.Errorf("automatic restart disabled")
+			return fmt.Errorf("automatic restart requires manage or container.restart-policy")
 		}
+		delete(h, "RestartPolicy")
 	}
 	return keep(h, "Binds", "Mounts", "NetworkMode", "PortBindings", "PublishAllPorts",
 		"PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode",
-		"AutoRemove", "ConsoleSize", "ReadonlyRootfs", "Init", "CapDrop", "ShmSize", "Tmpfs",
+		"AutoRemove", "RestartPolicy", "ConsoleSize", "ReadonlyRootfs", "Init", "CapDrop", "ShmSize", "Tmpfs",
 		"Dns", "DnsOptions", "DnsSearch", "ExtraHosts", "GroupAdd", "Ulimits",
 		"Memory", "MemoryReservation", "MemorySwap", "PidsLimit", "CpuShares", "CpuQuota", "CpuPeriod", "NanoCpus", "CpusetCpus", "CpusetMems")
 }
@@ -138,18 +143,19 @@ func (p *proxy) create(r *http.Request) error {
 		// resources stay in this sandbox even when the project name matches.
 		exact := slices.Contains(p.Manage, name)
 		labels := field(o, "Labels")
-		if !p.allows("container.create") && !p.inProject(labels) && !(exact && str(labels, project) == "") {
+		managed := p.inProject(labels) || (exact && str(labels, project) == "")
+		if !managed && !p.allows("container.create") {
 			return fmt.Errorf("container name or Compose project not permitted")
 		}
 		if name != "" && !exact {
 			q.Set("name", p.prefix()+name)
 		}
 		r.URL.RawQuery = q.Encode()
-		return p.containerOptions(r.Context(), o, p.serviceMounts(name, labels))
+		return p.containerOptions(r.Context(), o, p.serviceMounts(name, labels), managed || p.allows(restartPolicy))
 	})
 }
 
-func (p *proxy) containerOptions(ctx context.Context, o object, service serviceMounts) error {
+func (p *proxy) containerOptions(ctx context.Context, o object, service serviceMounts, allowRestart bool) error {
 	if err := exactKeys(o, "Labels", "HostConfig", "Volumes", "NetworkingConfig"); err != nil {
 		return err
 	}
@@ -162,7 +168,7 @@ func (p *proxy) containerOptions(ctx context.Context, o object, service serviceM
 		h = object{}
 		o["HostConfig"] = h
 	}
-	if err := hostOptions(h); err != nil {
+	if err := hostOptions(h, allowRestart); err != nil {
 		return err
 	}
 	if err := p.mounts(ctx, h, service); err != nil {

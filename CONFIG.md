@@ -108,6 +108,17 @@ dood adds a sandbox prefix to the resource names unless a container has an exact
 The agent can manage project resources that this sandbox created.
 Use local named volumes without driver options.
 
+### Automatic restart
+
+`manage` permits a restart policy for the named container or any service in the named Compose project.
+For other containers, add `permissions: [container.restart-policy]` to a role with `create: true` or `container.create`.
+The `restart` operation only permits a manual restart.
+
+Set `--restart unless-stopped` with `docker run` or `restart: unless-stopped` in a Compose service.
+dood checks this permission at creation. It does not permit `docker update`.
+Docker restarts the container without a new mount check from dood.
+Reloading dood does not change existing restart policies.
+
 ### Service secrets and persistent data
 
 Use the top-level `services` map to set host bind mounts for a managed container.
@@ -180,7 +191,7 @@ Use the resource and operation together, as in `volume.create`.
 | Resource | Operations |
 |---|---|
 | `image` | `inspect`, `pull`, `build` |
-| `container` | `create`, `inspect`, `list`, `start`, `stop`, `restart`, `kill`, `remove`, `rename`, `logs`, `exec`, `attach`, `wait`, `resize` |
+| `container` | `create`, `inspect`, `list`, `start`, `stop`, `restart`, `restart-policy`, `kill`, `remove`, `rename`, `logs`, `exec`, `attach`, `wait`, `resize` |
 | `network` | `create`, `inspect`, `list`, `remove` |
 | `volume` | `create`, `inspect`, `list`, `mount`, `remove` |
 

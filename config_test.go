@@ -180,6 +180,7 @@ func TestRejectBadPolicies(t *testing.T) {
 		{"create: true", "manage: [" + strings.Repeat("a", 64) + "]"},
 		{"[dev, logs, dev]", "[absent]"},
 		{"[logs, exec, restart]", "[delete]"},
+		{"[logs, exec, restart]", "[restart-policy]"},
 		{"[api, db]", "[]"},
 		{"[api, db]", "[bad/name]"},
 		{"create: true", "creat: true"},
@@ -215,11 +216,19 @@ roles:
     permissions: [image.build]
   observer:
     permissions: [container.list, volume.inspect]
+  developer:
+    create: true
+  persistent:
+    permissions: [container.restart-policy]
 sandboxes:
   a:
     roles: [puller, observer]
   b:
     roles: [builder]
+  c:
+    roles: [developer, persistent]
+  d:
+    roles: [developer]
 `
 	var c config
 	if err := c.load(strings.NewReader(cfg), false); err != nil {
@@ -234,6 +243,10 @@ sandboxes:
 	}
 	if !b.image("build") || b.image("pull") || b.allows("volume.inspect") {
 		t.Fatal(b)
+	}
+	optedIn, defaults := c.Sandboxes["c"], c.Sandboxes["d"]
+	if !optedIn.allows(restartPolicy) || defaults.allows(restartPolicy) || !defaults.allows("container.restart") {
+		t.Fatal(optedIn, defaults)
 	}
 }
 
